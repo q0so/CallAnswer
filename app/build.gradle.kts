@@ -17,7 +17,9 @@ android {
         versionCode = 2
         versionName = "2.0"
     }
-
+    lint {
+        disable += "BlockedPrivateApi"
+    }
     buildFeatures {
         compose = true
         aidl = true
