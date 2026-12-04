@@ -20,4 +20,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: CallAnswerer-debug
-          path: app/build/outputs/apk/releases/app-release.apk
+          path: app/build/outputs/apk/release/app-release.apk
