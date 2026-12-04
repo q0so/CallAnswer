@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Call Answerer</string>
+    <string name="a11y_desc">Optional fallback: taps the Answer button of WhatsApp and Telegram calls when the normal notification action does not work. It only acts for a few seconds after an incoming call that matches your answer rules.</string>
+</resources>
