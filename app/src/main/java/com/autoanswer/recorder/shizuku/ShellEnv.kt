@@ -5,15 +5,58 @@ import android.content.pm.ApplicationInfo
 import android.os.Looper
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 
-/** Builds a Context that behaves like the shell package, inside the Shizuku user service process. */
+/**
+ * Builds a Context that behaves like the shell package, inside the Shizuku user service process.
+ * Vendors change ActivityThread internals (Samsung One UI in particular), so several strategies are tried in turn;
+ * [how] tells which one worked and is shown in the device report.
+ */
 object ShellEnv {
+    @Volatile var how: String = "not created yet"
+        private set
+
     val context: Context by lazy { create() }
 
     private fun create(): Context {
         runCatching { HiddenApiBypass.addHiddenApiExemptions("") }
         try { Looper.prepareMainLooper() } catch (_: Throwable) { /* already prepared */ }
-
         val atClass = Class.forName("android.app.ActivityThread")
+
+        val errors = StringBuilder()
+
+        // Strategy 1: hand-made ActivityThread (works on AOSP and Pixel/Xiaomi)
+        try {
+            val c = fromManualThread(atClass)
+            how = "manual ActivityThread"
+            return c
+        } catch (t: Throwable) {
+            errors.append("manual: ${t.javaClass.simpleName}: ${t.message}; ")
+        }
+
+        // Strategy 2: let the framework build the system thread itself (what scrcpy does; robust on Samsung)
+        try {
+            val at = atClass.getMethod("systemMain").invoke(null)
+            val sys = atClass.getMethod("getSystemContext").invoke(at) as Context
+            how = "ActivityThread.systemMain"
+            return FakeContext(sys)
+        } catch (t: Throwable) {
+            errors.append("systemMain: ${t.javaClass.simpleName}: ${t.cause?.message ?: t.message}; ")
+        }
+
+        // Strategy 3: an ActivityThread that already exists in this process
+        try {
+            val at = atClass.getMethod("currentActivityThread").invoke(null)
+                ?: error("no current ActivityThread")
+            val sys = atClass.getMethod("getSystemContext").invoke(at) as Context
+            how = "currentActivityThread"
+            return FakeContext(sys)
+        } catch (t: Throwable) {
+            errors.append("current: ${t.javaClass.simpleName}: ${t.message}")
+        }
+        how = "FAILED"
+        throw IllegalStateException("could not create a shell Context ($errors)")
+    }
+
+    private fun fromManualThread(atClass: Class<*>): Context {
         val ctor = atClass.getDeclaredConstructor().apply { isAccessible = true }
         val at = ctor.newInstance()
 

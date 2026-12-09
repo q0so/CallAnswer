@@ -16,6 +16,12 @@ object VoipApps {
 
     val allPackages: Set<String> = all.flatMap { it.packages }.toSet()
 
+    /** In-call UIs of the phone app: used only as a fallback to answer a normal call (for example on Samsung). */
+    val dialerPackages: Set<String> = setOf(
+        "com.samsung.android.incallui", "com.samsung.android.dialer", "com.android.incallui",
+        "com.google.android.dialer", "com.android.dialer", "com.android.server.telecom"
+    )
+
     // Arabic words are written as escapes so the file never depends on source encoding.
     // answer: answer / accept / pick up + Arabic (rad, ijaba, qubul, istiqbal) + es/fr/tr/de/pt
     val answerRx = Regex(
@@ -31,6 +37,13 @@ object VoipApps {
         RegexOption.IGNORE_CASE
     )
 }
+
+/** Words of a "hang up" / "end call" button (used for the optional hang-up after the greeting in WhatsApp/Telegram calls). */
+val hangupRx = Regex(
+    "hang up|hangup|hang-up|end call|(?<![a-z])end(?![a-z])|" +
+        "\u0625\u0646\u0647\u0627\u0621|\u0627\u0646\u0647\u0627\u0621|\u0625\u063a\u0644\u0627\u0642|colgar|raccrocher|auflegen|bitir|desligar",
+    RegexOption.IGNORE_CASE
+)
 
 object CallBridge {
     /** True while a WhatsApp/Telegram call notification is showing: telephony greeting/recording must stay out of it. */

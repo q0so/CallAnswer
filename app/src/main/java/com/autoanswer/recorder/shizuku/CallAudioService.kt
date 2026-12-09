@@ -14,6 +14,7 @@ import java.io.FileOutputStream
 import java.lang.reflect.InvocationTargetException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -43,8 +44,8 @@ class CallAudioService : ICallAudioService.Stub() {
 
     @Volatile private var running = false
     @Volatile private var recordedSamples = 0L
-    @Volatile private var greetingStart = -1L
     @Volatile private var peak = 0
+    @Volatile private var playStateValue = 0          // 0 idle/no greeting, 1 waiting/playing, 2 finished, -1 not playable
     @Volatile private var injectStatus = "none"
 
     private var audioMgr: AudioManager? = null
@@ -52,6 +53,7 @@ class CallAudioService : ICallAudioService.Stub() {
     private var track: AudioTrack? = null
     private var rec: AudioRecord? = null
     private var mixGreeting = true
+    private val starts = CopyOnWriteArrayList<Long>()  // recorded-sample position at which each play of the greeting started
     private var out: FileOutputStream? = null
     private var outPfd: ParcelFileDescriptor? = null
     private var recThread: Thread? = null
@@ -74,7 +76,7 @@ class CallAudioService : ICallAudioService.Stub() {
         val interceptable = try {
             AudioManager::class.java.getMethod("isPstnCallAudioInterceptable").invoke(am).toString()
         } catch (t: Throwable) { "unknown (${t.root()})" }
-        "uid=${Process.myUid()}  pstnCallAudioInterceptable=$interceptable\n${diag(am)}"
+        "uid=${Process.myUid()}  pstnCallAudioInterceptable=$interceptable\n${diag(am)}\nshellContext=${ShellEnv.how}"
     } catch (t: Throwable) {
         "probe failed: ${t.root()}"
     }
@@ -86,7 +88,10 @@ class CallAudioService : ICallAudioService.Stub() {
         muteMic: Boolean,
         diagnostic: Boolean,
         audioMode: Int,
-        outputType: Int
+        outputType: Int,
+        startDelayMs: Int,
+        repeatCount: Int,
+        repeatGapMs: Int
     ): String {
         stopInternal()
         val r = StringBuilder()
@@ -97,21 +102,15 @@ class CallAudioService : ICallAudioService.Stub() {
             greeting = greetingPcm?.let { readPcm(it) } ?: ShortArray(0)
             outPfd = recordingPcm
             out = recordingPcm?.let { FileOutputStream(it.fileDescriptor) }
-            recordedSamples = 0; greetingStart = -1; peak = 0
+            recordedSamples = 0; peak = 0
+            starts.clear()
+            playStateValue = 0
             running = true
             expectedType = if (outputType > 0) outputType else AudioDeviceInfo.TYPE_TELEPHONY
+            val repeats = repeatCount.coerceIn(1, 10)
 
-            note("greeting=${greeting.size / RATE.toFloat()}s")
+            note("greeting=${greeting.size / RATE.toFloat()}s start delay=${startDelayMs}ms repeat=${repeats}x gap=${repeatGapMs}ms")
             applyMode(am, audioMode) { note(it) }
-
-            if (muteMic) {
-                try {
-                    micWasMuted = am.isMicrophoneMute
-                    am.isMicrophoneMute = true
-                    micChanged = true
-                    note("microphone muted")
-                } catch (t: Throwable) { note("mic mute failed: ${t.root()}") }
-            }
 
             // ---- recorder: downlink extraction -> VOICE_DOWNLINK -> VOICE_CALL
             val recFmt = AudioFormat.Builder()
@@ -150,18 +149,35 @@ class CallAudioService : ICallAudioService.Stub() {
             } catch (_: Throwable) { "unknown" }
             injectStatus = "none"
             if (greeting.isNotEmpty() && interceptable == "false") {
-                note("pstnCallAudioInterceptable=false -> greeting NOT played (this device cannot inject into the call)")
+                note("pstnCallAudioInterceptable=false -> this phone cannot inject audio into the call line")
                 injectStatus = "unsupported"
+                playStateValue = -1
             } else if (greeting.isNotEmpty()) {
                 track = openUplink(am, ctx, RATE, 1, outputType) { note(it) }
                 if (track == null) {
-                    note("WARNING: could not route to output type $expectedType -> greeting NOT played (no speaker fallback)")
+                    note("WARNING: could not route to output type $expectedType -> greeting NOT played on the call line")
                     injectStatus = "BLOCKED: not routed to output type $expectedType; nothing was played"
+                    playStateValue = -1
                 } else {
                     note("injector ready (output type $expectedType)")
+                    playStateValue = 1            // set here, not in the thread, so the app never sees a gap
                 }
             }
-            track?.let { t -> playThread = Thread({ playLoop(t) }, "play").also { it.start() } }
+
+            // The phone microphone is muted only when the greeting really goes through the call line. When it does not
+            // (speaker fallback in the app), the microphone must stay open so the caller can hear the loudspeaker.
+            if (muteMic && track != null) {
+                try {
+                    micWasMuted = am.isMicrophoneMute
+                    am.isMicrophoneMute = true
+                    micChanged = true
+                    note("microphone muted")
+                } catch (t: Throwable) { note("mic mute failed: ${t.root()}") }
+            }
+
+            track?.let { t ->
+                playThread = Thread({ playLoop(t, startDelayMs, repeats, repeatGapMs) }, "play").also { it.start() }
+            }
         } catch (t: Throwable) {
             note("startSession error: ${t.root()}")
         }
@@ -171,9 +187,13 @@ class CallAudioService : ICallAudioService.Stub() {
     @Synchronized
     override fun stopSession(): String = stopInternal()
 
-    override fun answerWithKeyEvent() {
-        try { Runtime.getRuntime().exec(arrayOf("input", "keyevent", "5")).waitFor() } catch (_: Throwable) {}
+    override fun answerWithKeyEvent() = pressKey(5)
+
+    override fun pressKey(keyCode: Int) {
+        try { Runtime.getRuntime().exec(arrayOf("input", "keyevent", keyCode.toString())).waitFor() } catch (_: Throwable) {}
     }
+
+    override fun playState(): Int = playStateValue
 
     @Synchronized
     override fun selfTest(muteMic: Boolean, audioMode: Int, outputType: Int): String {
@@ -278,6 +298,7 @@ class CallAudioService : ICallAudioService.Stub() {
         }
         step("battery optimisation off", "cmd deviceidle whitelist +$pkg")
         step("run in background", "cmd appops set $pkg RUN_ANY_IN_BACKGROUND allow")
+        step("run in background (legacy)", "cmd appops set $pkg RUN_IN_BACKGROUND allow")
         step("restricted settings", "cmd appops set $pkg ACCESS_RESTRICTED_SETTINGS allow")
         step("Xiaomi: start from background", "cmd appops set $pkg 10021 allow")
         step("Xiaomi: show on lock screen", "cmd appops set $pkg 10020 allow")
@@ -324,11 +345,11 @@ class CallAudioService : ICallAudioService.Stub() {
         modeChanged = false
     }
 
-    /** Waits (up to 3 s) until the track is routed to [expected], feeding silence to force routing. */
+    /** Waits (up to 2.5 s) until the track is routed to [expected], feeding silence to force routing. */
     private fun waitRoute(t: AudioTrack, ch: Int, rate: Int, expected: Int): Int {
         val silence = ShortArray(rate / 50 * ch)
         var type = -1
-        val end = System.currentTimeMillis() + 3000
+        val end = System.currentTimeMillis() + 2500
         while (System.currentTimeMillis() < end) {
             runCatching { t.write(silence, 0, silence.size, AudioTrack.WRITE_NON_BLOCKING) }
             val d = t.routedDevice
@@ -428,14 +449,16 @@ class CallAudioService : ICallAudioService.Stub() {
             val n = try { ar.read(buf, 0, buf.size) } catch (_: Throwable) { -1 }
             if (n < 0) break
             if (n == 0) continue
-            val gs = greetingStart
-            if (mixGreeting && gs >= 0) {
-                val base = recordedSamples - gs
-                for (i in 0 until n) {
-                    val gi = base + i
-                    if (gi >= 0 && gi < greeting.size) {
-                        val s = buf[i] + greeting[gi.toInt()]
-                        buf[i] = max(-32768, min(32767, s)).toShort()
+            if (mixGreeting && starts.isNotEmpty()) {
+                for (gs in starts) {
+                    val base = recordedSamples - gs
+                    if (base >= greeting.size || base + n <= 0) continue
+                    for (i in 0 until n) {
+                        val gi = base + i
+                        if (gi >= 0 && gi < greeting.size) {
+                            val sum = buf[i] + greeting[gi.toInt()]
+                            buf[i] = max(-32768, min(32767, sum)).toShort()
+                        }
                     }
                 }
             }
@@ -450,19 +473,43 @@ class CallAudioService : ICallAudioService.Stub() {
         }
     }
 
-    /** The track was already verified (routed + playing at volume 0) by openUplink: just play the greeting. */
-    private fun playLoop(t: AudioTrack) {
+    /** Sleeps up to [ms] but returns false as soon as the session is stopped. */
+    private fun sleepWhileRunning(ms: Long): Boolean {
+        var left = ms
+        while (left > 0) {
+            if (!running) return false
+            val step = min(100L, left)
+            Thread.sleep(step)
+            left -= step
+        }
+        return running
+    }
+
+    /**
+     * The track was already verified (routed + playing at volume 0) by openUplink.
+     * Waits the start delay, then plays the greeting [repeats] times with [gapMs] between plays.
+     */
+    private fun playLoop(t: AudioTrack, delayMs: Int, repeats: Int, gapMs: Int) {
         try {
-            injectStatus = "uplink OK (output type $expectedType)"
+            injectStatus = "waiting ${delayMs}ms before the greeting"
+            if (!sleepWhileRunning(delayMs.toLong())) return
             t.setVolume(1f)
-            greetingStart = recordedSamples
-            var off = 0
-            while (running && off < greeting.size) {
-                val w = t.write(greeting, off, min(RATE / 10, greeting.size - off))
-                if (w < 0) break
-                off += w
+            val drainMs = t.bufferSizeInFrames.toLong() * 1000 / RATE + 300     // upper bound for the queued audio to leave
+            for (n in 1..repeats) {
+                if (!running) return
+                starts.add(recordedSamples)
+                injectStatus = "uplink OK (output type $expectedType), greeting $n/$repeats"
+                var off = 0
+                while (running && off < greeting.size) {
+                    val w = t.write(greeting, off, min(RATE / 10, greeting.size - off))
+                    if (w < 0) break
+                    off += w
+                }
+                if (!sleepWhileRunning(drainMs)) return
+                if (n < repeats && !sleepWhileRunning(gapMs.toLong())) return
             }
-            Thread.sleep(400)
+            injectStatus = "uplink OK (output type $expectedType), greeting done"
+            if (running) playStateValue = 2
         } catch (_: Throwable) {
         }
     }

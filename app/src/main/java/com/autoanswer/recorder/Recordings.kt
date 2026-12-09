@@ -264,7 +264,7 @@ object RecordingPlayer {
         positionMs = ms
     }
 
-    fun setSpeed(s: Float) {
+    fun updSpeed(s: Float) {
         speed = s
         applySpeed()
     }

@@ -23,6 +23,8 @@ import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -30,6 +32,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -46,6 +50,8 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Slider
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
@@ -77,6 +83,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
@@ -355,5 +362,128 @@ fun GreetingPicker(selectedId: String?, inheritLabel: String?, onSelect: (String
             }
             DropdownMenuItem(text = { Text("No greeting (silent)") }, onClick = { onSelect(NO_GREETING); open = false })
         }
+    }
+}
+
+// ---------------------------------------------------------------------- sliders
+
+/** Integer slider with a title and the current value on the right. Saves when the finger is lifted. */
+@Composable
+fun SliderRow(
+    title: String,
+    valueText: String,
+    value: Int,
+    min: Int,
+    max: Int,
+    enabled: Boolean = true,
+    onChange: (Int) -> Unit,
+) {
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            Text(valueText, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+        }
+        Slider(
+            value = value.toFloat(),
+            onValueChange = { onChange(it.roundToInt().coerceIn(min, max)) },
+            onValueChangeFinished = { Prefs.save() },
+            valueRange = min.toFloat()..max.toFloat(),
+            enabled = enabled,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------- schedule editor
+
+/** Create or edit one schedule: name, days, time window and an optional own greeting. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ScheduleEditorDialog(
+    initial: Schedule?,
+    onDismiss: () -> Unit,
+    onSave: (Schedule) -> Unit,
+    onDelete: (() -> Unit)?,
+) {
+    var name by remember { mutableStateOf(initial?.name ?: "Schedule ${Prefs.schedules.size + 1}") }
+    var days by remember { mutableStateOf(initial?.days ?: Schedules.ALL_DAYS) }
+    var from by remember { mutableStateOf(initial?.fromMin ?: (1 * 60)) }
+    var to by remember { mutableStateOf(initial?.toMin ?: (8 * 60)) }
+    var greeting by remember { mutableStateOf(initial?.greetingId) }
+    var editing by remember { mutableStateOf<String?>(null) }     // "from" | "to"
+
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(
+            shape = MaterialTheme.shapes.extraLarge,
+            tonalElevation = 6.dp,
+            modifier = Modifier.padding(20.dp)
+        ) {
+            Column(
+                Modifier.padding(24.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text(if (initial == null) "New schedule" else "Edit schedule", style = MaterialTheme.typography.titleLarge)
+
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it.take(30) },
+                    label = { Text("Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Text("Days", style = MaterialTheme.typography.titleSmall)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Schedules.DAY_NAMES.forEachIndexed { i, d ->
+                        val on = (days and (1 shl i)) != 0
+                        FilterChip(selected = on, onClick = { days = days xor (1 shl i) }, label = { Text(d) })
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { days = Schedules.ALL_DAYS }) { Text("Every day") }
+                    TextButton(onClick = { days = Schedules.WEEKDAYS }) { Text("Weekdays") }
+                    TextButton(onClick = { days = Schedules.WEEKEND }) { Text("Weekend") }
+                }
+
+                Text("Time", style = MaterialTheme.typography.titleSmall)
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    FilledTonalButton(onClick = { editing = "from" }) { Text("From  ${Schedules.fmt(from)}") }
+                    FilledTonalButton(onClick = { editing = "to" }) { Text("To  ${Schedules.fmt(to)}") }
+                }
+                InfoText("Overnight windows work (22:00 to 07:00 belongs to the day it starts on). Same start and end = all day.")
+
+                Text("Greeting during this schedule", style = MaterialTheme.typography.titleSmall)
+                GreetingPicker(greeting, "Normal greeting (no override)") { greeting = it }
+                InfoText("While this schedule is active its greeting replaces the main greeting. A greeting set for a specific person still wins.")
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    if (onDelete != null) {
+                        TextButton(onClick = onDelete) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+                        Spacer(Modifier.weight(1f))
+                    }
+                    TextButton(onClick = onDismiss) { Text("Cancel") }
+                    TextButton(
+                        enabled = days != 0 && name.isNotBlank(),
+                        onClick = {
+                            onSave(
+                                Schedule(
+                                    id = initial?.id ?: Prefs.newScheduleId(),
+                                    name = name.trim(),
+                                    enabled = initial?.enabled ?: true,
+                                    fromMin = from,
+                                    toMin = to,
+                                    days = days,
+                                    greetingId = greeting,
+                                )
+                            )
+                        }
+                    ) { Text("Save") }
+                }
+            }
+        }
+    }
+
+    when (editing) {
+        "from" -> TimeDialog("Starts at", from, { editing = null }) { from = it; editing = null }
+        "to" -> TimeDialog("Ends at", to, { editing = null }) { to = it; editing = null }
     }
 }

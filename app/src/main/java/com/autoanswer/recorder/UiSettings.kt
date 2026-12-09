@@ -25,6 +25,9 @@ import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -43,6 +46,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -54,45 +58,95 @@ fun SettingsTab(a: Actions, tick: Int, openGreetings: () -> Unit) {
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Appear(0) { ScheduleCard() }
+        Appear(0) { SchedulesCard() }
         Appear(1) { WhoCard(a, tick) }
         Appear(2) { TimingCard() }
-        Appear(3) { VoipCard(a, tick) }
-        Appear(4) { SilenceCard() }
-        Appear(5) { GreetingsLinkCard(openGreetings) }
-        Appear(6) { StorageCard(a) }
-        Appear(7) { AdvancedCard() }
+        Appear(3) { PlaybackCard() }
+        Appear(4) { VoipCard(a, tick) }
+        Appear(5) { SilenceCard() }
+        Appear(6) { GreetingsLinkCard(openGreetings) }
+        Appear(7) { StorageCard(a) }
+        Appear(8) { AdvancedCard() }
     }
 }
 
-// ---------------------------------------------------------------------- schedule
+// ---------------------------------------------------------------------- schedules
 
 @Composable
-private fun ScheduleCard() {
-    var editing by remember { mutableStateOf<String?>(null) }    // "from" | "to"
-    SectionCard("Schedule", Icons.Rounded.Schedule) {
+private fun SchedulesCard() {
+    var editing by remember { mutableStateOf<Schedule?>(null) }
+    var creating by remember { mutableStateOf(false) }
+    SectionCard("Schedules", Icons.Rounded.Schedule) {
         SwitchRow(
-            "Only answer during these hours",
-            "Outside the window the phone rings normally and nothing is answered.",
-            Prefs.scheduleEnabled
-        ) { Prefs.scheduleEnabled = it; Prefs.save() }
-        AnimatedVisibility(visible = Prefs.scheduleEnabled) {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    FilledTonalButton(onClick = { editing = "from" }) { Text("From  ${AnswerPolicy.fmt(Prefs.scheduleFrom)}") }
-                    FilledTonalButton(onClick = { editing = "to" }) { Text("To  ${AnswerPolicy.fmt(Prefs.scheduleTo)}") }
-                }
-                InfoText("Overnight ranges work too (for example 22:00 to 07:00). Same start and end = all day.")
-            }
+            "Only answer during schedules",
+            "Off: calls are always answered and schedules only choose the greeting. " +
+                "On: a call outside every enabled schedule keeps ringing.",
+            Prefs.scheduleGate
+        ) { Prefs.scheduleGate = it; Prefs.save() }
+
+        if (Prefs.schedules.isEmpty()) {
+            InfoText(
+                "No schedules yet. For example 01:00-08:00 with an \"I am asleep\" greeting and " +
+                    "14:00-20:00 with an \"I am at work\" greeting."
+            )
         }
+        Prefs.schedules.forEach { sc -> ScheduleRow(sc) { editing = sc } }
+
+        FilledTonalButton(onClick = { creating = true }) {
+            Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Add schedule")
+        }
+        InfoText("If two schedules overlap, the one higher in the list is used. Greeting priority: specific person, then schedule, then contacts/unknown group, then the default.")
     }
-    when (editing) {
-        "from" -> TimeDialog("Answer from", Prefs.scheduleFrom, { editing = null }) {
-            Prefs.scheduleFrom = it; Prefs.save(); editing = null
+
+    if (creating) {
+        ScheduleEditorDialog(
+            initial = null,
+            onDismiss = { creating = false },
+            onSave = { sc -> Prefs.schedules = Prefs.schedules + sc; Prefs.save(); creating = false },
+            onDelete = null,
+        )
+    }
+    editing?.let { cur ->
+        ScheduleEditorDialog(
+            initial = cur,
+            onDismiss = { editing = null },
+            onSave = { sc ->
+                Prefs.schedules = Prefs.schedules.map { if (it.id == sc.id) sc else it }
+                Prefs.save(); editing = null
+            },
+            onDelete = {
+                Prefs.schedules = Prefs.schedules.filter { it.id != cur.id }
+                Prefs.save(); editing = null
+            },
+        )
+    }
+}
+
+@Composable
+private fun ScheduleRow(sc: Schedule, onEdit: () -> Unit) {
+    val greetingText = when (sc.greetingId) {
+        null -> "Normal greeting"
+        NO_GREETING -> "No greeting (silent)"
+        else -> Prefs.greetings.firstOrNull { it.id == sc.greetingId }?.name ?: "Missing greeting"
+    }
+    Row(
+        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium).clickable { onEdit() }.padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(sc.name, style = MaterialTheme.typography.bodyLarge)
+            InfoText(Schedules.summary(sc))
+            InfoText("Greeting: $greetingText")
         }
-        "to" -> TimeDialog("Answer until", Prefs.scheduleTo, { editing = null }) {
-            Prefs.scheduleTo = it; Prefs.save(); editing = null
-        }
+        Switch(
+            checked = sc.enabled,
+            onCheckedChange = { on ->
+                Prefs.schedules = Prefs.schedules.map { if (it.id == sc.id) it.copy(enabled = on) else it }
+                Prefs.save()
+            }
+        )
     }
 }
 
@@ -147,6 +201,54 @@ private fun TimingCard() {
     }
 }
 
+// ---------------------------------------------------------------------- greeting playback
+
+@Composable
+private fun PlaybackCard() {
+    SectionCard("Greeting playback", Icons.Rounded.RecordVoiceOver) {
+        SliderRow("Start the greeting after", "${Prefs.greetingDelaySec} s", Prefs.greetingDelaySec, 0, 30) {
+            Prefs.greetingDelaySec = it
+        }
+        InfoText("Time between answering and the first word of the greeting. 0 = right away.")
+
+        HorizontalDivider()
+        SliderRow(
+            "Play the greeting",
+            if (Prefs.repeatCount == 1) "once" else "${Prefs.repeatCount} times",
+            Prefs.repeatCount, 1, 10
+        ) { Prefs.repeatCount = it }
+        SliderRow(
+            "Wait between repeats", "${Prefs.repeatGapSec} s", Prefs.repeatGapSec, 0, 30,
+            enabled = Prefs.repeatCount > 1
+        ) { Prefs.repeatGapSec = it }
+        InfoText("The wait starts when the greeting has finished, then it plays again until the number of times is reached.")
+
+        HorizontalDivider()
+        SwitchRow(
+            "Hang up after the greeting",
+            "Ends the call when the last repetition has finished. Calls without a greeting are left open.",
+            Prefs.hangUpAfter
+        ) { Prefs.hangUpAfter = it; Prefs.save() }
+        AnimatedVisibility(visible = Prefs.hangUpAfter) {
+            SliderRow("Wait before hanging up", "${Prefs.hangUpDelaySec} s", Prefs.hangUpDelaySec, 0, 30) {
+                Prefs.hangUpDelaySec = it
+            }
+        }
+
+        HorizontalDivider()
+        SwitchRow(
+            "Loudspeaker fallback",
+            "If this phone cannot send audio into the call line (some Samsung phones, for example), play the greeting " +
+                "through the loudspeaker; the caller hears it through the microphone.",
+            Prefs.speakerFallback
+        ) { Prefs.speakerFallback = it; Prefs.save() }
+        SliderRow("Loudspeaker volume", "${Prefs.speakerVolume}%", Prefs.speakerVolume, 20, 100) {
+            Prefs.speakerVolume = it
+        }
+        InfoText("Used for the fallback above and for WhatsApp / Telegram calls.")
+    }
+}
+
 // ---------------------------------------------------------------------- WhatsApp / Telegram
 
 @Composable
@@ -162,11 +264,17 @@ private fun VoipCard(a: Actions, tick: Int) {
             Prefs.telegramEnabled = it; Prefs.save()
             if (it && ShizukuHelper.bound) a.fixDevice()
         }
+        SwitchRow(
+            "Play the greeting in these calls",
+            "Through the loudspeaker: WhatsApp and Telegram do not allow other apps to inject audio, so the caller hears " +
+                "it through your microphone. Uses the greeting rules, delay, repeats and hang-up above.",
+            Prefs.voipGreeting
+        ) { Prefs.voipGreeting = it; Prefs.save() }
         CheckRow(listenerOk, "Notification access", "Grant") { a.openListenerSettings() }
         CheckRow(a11yOk, "Accessibility fallback (taps the Answer button)", "Enable") { a.openAccessibilitySettings() }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button(onClick = a.fixDevice, enabled = ShizukuHelper.bound && !ShizukuHelper.preparing) {
-                Text(if (ShizukuHelper.preparing) "Working..." else "Fix Poco/Xiaomi restrictions")
+                Text(if (ShizukuHelper.preparing) "Working..." else "Fix Poco/Xiaomi/Samsung restrictions")
             }
             AnimatedVisibility(visible = ShizukuHelper.preparing) {
                 CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 3.dp)
@@ -178,8 +286,7 @@ private fun VoipCard(a: Actions, tick: Int) {
         InfoText(
             "The fix button uses Shizuku to switch off battery limits, allow background start / lock-screen display, " +
                 "grant notification access and turn on the accessibility fallback. " +
-                "Answer only: the greeting cannot be played into, and the call cannot be recorded for, WhatsApp/Telegram calls. " +
-                "Uses the same timing and who-to-answer rules."
+                "VoIP calls cannot be recorded. Uses the same timing and who-to-answer rules."
         )
     }
 }

@@ -15,9 +15,9 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.13
-      - name: Build release APK
+      - name: Build release APK (signed, optimised)
         run: gradle assembleRelease --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: CallAnswerer-debug
-          path: app/build/outputs/apk/releases/app-release.apk
+          name: CallAnswerer-release
+          path: app/build/outputs/apk/release/*.apk

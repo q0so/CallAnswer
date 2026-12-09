@@ -108,7 +108,7 @@ fun GreetingsPage(a: Actions, importing: Boolean) {
                     Spacer(Modifier.width(8.dp))
                     Text("Add person / number")
                 }
-                InfoText("Order of priority: a specific number first, then saved contacts or unknown numbers, then the default.")
+                InfoText("Order of priority: a specific number first, then the active schedule (Settings > Schedules), then saved contacts or unknown numbers, then the default.")
             }
         }
     }

@@ -213,7 +213,7 @@ private fun PlayerBar() {
                 SPEEDS.forEachIndexed { i, s ->
                     SegmentedButton(
                         selected = RecordingPlayer.speed == s,
-                        onClick = { RecordingPlayer.setSpeed(s) },
+                        onClick = { RecordingPlayer.updSpeed(s) },
                         shape = SegmentedButtonDefaults.itemShape(index = i, count = SPEEDS.size),
                         label = { Text(SPEED_LABELS[i]) }
                     )

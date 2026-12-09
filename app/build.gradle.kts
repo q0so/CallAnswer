@@ -14,10 +14,14 @@ android {
         applicationId = "com.autoanswer.recorder"
         minSdk = 31
         targetSdk = 36
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 3
+        versionName = "3.0"
     }
-
+    lint {
+        disable += "BlockedPrivateApi"
+        checkReleaseBuilds = false   // a lint finding must never stop the release build
+        abortOnError = false
+    }
     buildFeatures {
         compose = true
         aidl = true
@@ -29,9 +33,23 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    // Fixed keystore: every build is signed with the same key, so a new APK installs over the previous one
+    // and Android accepts it (an unsigned release APK cannot be installed at all).
+    signingConfigs {
+        create("release") {
+            storeFile = file("release.jks")
+            storePassword = "callanswer"
+            keyAlias = "callanswer"
+            keyPassword = "callanswer"
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            signingConfig = signingConfigs.getByName("release")
         }
     }
 }

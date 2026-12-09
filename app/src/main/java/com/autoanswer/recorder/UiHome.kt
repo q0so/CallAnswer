@@ -62,7 +62,12 @@ fun HomeTab(a: Actions, tick: Int, openGreetings: () -> Unit) {
 private fun summaryLine(): String {
     val who = Prefs.answerMode.title
     val whenText = if (Prefs.delayedMode) "after ${Prefs.delaySeconds}s" else "immediately"
-    val sched = if (Prefs.scheduleEnabled) " · ${AnswerPolicy.fmt(Prefs.scheduleFrom)}-${AnswerPolicy.fmt(Prefs.scheduleTo)}" else ""
+    val active = Prefs.schedules.count { it.enabled }
+    val sched = when {
+        Prefs.scheduleGate && active > 0 -> " · $active schedule(s)"
+        active > 0 -> " · $active greeting schedule(s)"
+        else -> ""
+    }
     return "$who · $whenText$sched"
 }
 

@@ -15,18 +15,23 @@ import android.view.accessibility.AccessibilityNodeInfo
  */
 class AnswerAccessibilityService : AccessibilityService() {
 
+    enum class Mode { ANSWER, HANGUP }
+
     companion object {
         @Volatile var instance: AnswerAccessibilityService? = null
         @Volatile private var wantUntil = 0L
+        @Volatile private var mode = Mode.ANSWER
 
         val isRunning: Boolean get() = instance != null
 
-        fun request(ms: Long) {
+        fun request(ms: Long, m: Mode = Mode.ANSWER) {
+            mode = m
             wantUntil = SystemClock.uptimeMillis() + ms
             instance?.kick()
         }
 
-        private val ALLOWED = VoipApps.allPackages + setOf("com.android.systemui", "com.miui.systemui", "com.miui.notification")
+        private val ALLOWED = VoipApps.allPackages + VoipApps.dialerPackages +
+            setOf("com.android.systemui", "com.miui.systemui", "com.miui.notification")
     }
 
     private val h = Handler(Looper.getMainLooper())
@@ -82,7 +87,7 @@ class AnswerAccessibilityService : AccessibilityService() {
             if (click(node)) {
                 lastClick = SystemClock.uptimeMillis()
                 wantUntil = 0
-                SessionLog.add("Accessibility: tapped Answer in $pkg")
+                SessionLog.add("Accessibility: tapped ${if (mode == Mode.ANSWER) "Answer" else "Hang up"} in $pkg")
                 return true
             }
         }
@@ -93,9 +98,18 @@ class AnswerAccessibilityService : AccessibilityService() {
         if (n == null || depth > 25) return null
         val text = (n.text?.toString().orEmpty() + " " + n.contentDescription?.toString().orEmpty()).trim()
         val id = n.viewIdResourceName.orEmpty()
-        val byText = text.isNotEmpty() && text.length <= 40 &&
+        val answering = mode == Mode.ANSWER
+        val byText = text.isNotEmpty() && text.length <= 40 && if (answering) {
             VoipApps.answerRx.containsMatchIn(text) && !VoipApps.declineRx.containsMatchIn(text)
-        val byId = id.contains("accept", ignoreCase = true) || id.contains("answer", ignoreCase = true)
+        } else {
+            hangupRx.containsMatchIn(text)
+        }
+        val byId = if (answering) {
+            id.contains("accept", ignoreCase = true) || id.contains("answer", ignoreCase = true)
+        } else {
+            id.contains("end_call", ignoreCase = true) || id.contains("hangup", ignoreCase = true) ||
+                id.contains("hang_up", ignoreCase = true) || id.contains("endcall", ignoreCase = true)
+        }
         if (n.isVisibleToUser && (byText || byId)) return n
         for (i in 0 until n.childCount) {
             val r = findAnswerNode(n.getChild(i), depth + 1)

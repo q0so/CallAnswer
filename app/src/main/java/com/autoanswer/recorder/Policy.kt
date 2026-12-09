@@ -129,28 +129,66 @@ object Callers {
     }
 }
 
-object AnswerPolicy {
-    data class Decision(val answer: Boolean, val reason: String)
+/** Multiple time windows with days of the week. */
+object Schedules {
+    const val ALL_DAYS = 127                       // bits 0..6 = Mon..Sun
+    const val WEEKDAYS = 31                        // Mon..Fri
+    const val WEEKEND = 96                         // Sat, Sun
+    val DAY_NAMES = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+    /** Calendar.DAY_OF_WEEK (Sun = 1 ... Sat = 7) -> 0 = Monday ... 6 = Sunday. */
+    private fun dayIndex(cal: Calendar): Int = (cal.get(Calendar.DAY_OF_WEEK) + 5) % 7
+
+    private fun has(days: Int, i: Int): Boolean = (days and (1 shl i)) != 0
+
+    fun isActive(s: Schedule, cal: Calendar = Calendar.getInstance()): Boolean {
+        val now = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        val today = dayIndex(cal)
+        val yesterday = (today + 6) % 7
+        return when {
+            s.fromMin == s.toMin -> has(s.days, today)                              // same start and end = all day
+            s.fromMin < s.toMin -> has(s.days, today) && now >= s.fromMin && now < s.toMin
+            else -> (has(s.days, today) && now >= s.fromMin) || (has(s.days, yesterday) && now < s.toMin)   // overnight
+        }
+    }
+
+    /** First enabled schedule that is active right now (list order decides when windows overlap). */
+    fun activeNow(): Schedule? {
+        val cal = Calendar.getInstance()
+        return Prefs.schedules.firstOrNull { it.enabled && isActive(it, cal) }
+    }
+
+    fun daysLabel(days: Int): String {
+        if (days == ALL_DAYS) return "Every day"
+        if (days == 0) return "No days"
+        val runs = ArrayList<String>()
+        var i = 0
+        while (i < 7) {
+            if (!has(days, i)) { i++; continue }
+            var j = i
+            while (j + 1 < 7 && has(days, j + 1)) j++
+            runs.add(if (j - i >= 2) "${DAY_NAMES[i]}-${DAY_NAMES[j]}" else (i..j).joinToString(", ") { DAY_NAMES[it] })
+            i = j + 1
+        }
+        return runs.joinToString(", ")
+    }
 
     fun fmt(min: Int): String = String.format(Locale.US, "%02d:%02d", min / 60, min % 60)
 
-    fun withinSchedule(): Boolean {
-        val cal = Calendar.getInstance()
-        val now = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
-        val f = Prefs.scheduleFrom
-        val t = Prefs.scheduleTo
-        return when {
-            f == t -> true
-            f < t -> now in f until t
-            else -> now >= f || now < t         // overnight range
-        }
-    }
+    fun summary(s: Schedule): String = "${daysLabel(s.days)} · ${fmt(s.fromMin)}-${fmt(s.toMin)}"
+}
+
+object AnswerPolicy {
+    data class Decision(val answer: Boolean, val reason: String)
+
+    fun fmt(min: Int): String = Schedules.fmt(min)
 
     private fun inList(list: List<NumEntry>, c: CallerInfo) = list.any { Callers.matches(it, c) }
 
     fun decide(c: CallerInfo): Decision {
-        if (Prefs.scheduleEnabled && !withinSchedule()) {
-            return Decision(false, "outside schedule ${fmt(Prefs.scheduleFrom)}-${fmt(Prefs.scheduleTo)}")
+        // "Only answer during schedules": with no enabled schedule there is nothing to gate on, so everything is answered.
+        if (Prefs.scheduleGate && Prefs.schedules.any { it.enabled } && Schedules.activeNow() == null) {
+            return Decision(false, "outside all schedules")
         }
         return when (Prefs.answerMode) {
             AnswerMode.ALL -> Decision(true, "everyone")
@@ -172,11 +210,14 @@ object AnswerPolicy {
 }
 
 object GreetingResolver {
-    /** Picks the greeting for this caller: specific number > contacts/unknown group > default. null file = no greeting. */
+    /** Picks the greeting: specific number > active schedule > contacts/unknown group > default. null file = no greeting. */
     fun resolve(ctx: Context, c: CallerInfo): Pair<File?, String> {
         val chain = ArrayList<Pair<String, String?>>()
         Prefs.numberGreetings.firstOrNull { Callers.matches(NumEntry(it.number, it.label), c) }?.let {
             chain.add("number rule (${it.label.ifBlank { it.number }})" to it.greetingId)
+        }
+        Schedules.activeNow()?.let { sc ->
+            if (sc.greetingId != null) chain.add("schedule \"${sc.name}\"" to sc.greetingId)
         }
         if (c.isContact) chain.add("saved contacts" to Prefs.contactsGreetingId)
         else chain.add("unknown numbers" to Prefs.unknownGreetingId)

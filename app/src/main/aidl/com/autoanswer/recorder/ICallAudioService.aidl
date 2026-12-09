@@ -14,7 +14,9 @@ interface ICallAudioService {
     // recordingPcm: where raw 16 kHz mono 16-bit PCM of the call is written
     // audioMode: -1 = leave alone, 2 = MODE_IN_CALL, 3 = MODE_IN_COMMUNICATION
     // outputType: -1 = automatic (telephony), otherwise the AudioDeviceInfo type to pin the injection track to
-    String startSession(in ParcelFileDescriptor greetingPcm, in ParcelFileDescriptor recordingPcm, boolean muteMic, boolean diagnostic, int audioMode, int outputType) = 2;
+    // startDelayMs: wait this long before the greeting starts; repeatCount: how many times it is played (>= 1);
+    // repeatGapMs: wait between two plays.
+    String startSession(in ParcelFileDescriptor greetingPcm, in ParcelFileDescriptor recordingPcm, boolean muteMic, boolean diagnostic, int audioMode, int outputType, int startDelayMs, int repeatCount, int repeatGapMs) = 2;
 
     // Stops everything and returns a short summary.
     String stopSession() = 3;
@@ -24,6 +26,12 @@ interface ICallAudioService {
 
     // ~5 s test during an active call: injects a tone and checks whether it appears in the call uplink.
     String selfTest(boolean muteMic, int audioMode, int outputType) = 5;
+
+    // Greeting state: 0 = no greeting / idle, 1 = waiting or playing, 2 = finished, -1 = could not be played (injection unsupported or blocked).
+    int playState() = 7;
+
+    // Sends one key event with shell privileges (answer / end call fallbacks, for example on Samsung).
+    void pressKey(int keyCode) = 6;
 
     // Sets the in-call (voice call) stream volume with shell privileges; returns the resulting index or -1.
     int setVoiceCallVolume(int index) = 8;

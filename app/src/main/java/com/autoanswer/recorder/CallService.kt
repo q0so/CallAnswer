@@ -59,6 +59,9 @@ class CallService : Service() {
     private var pending: Runnable? = null
     private var sessionPcm: File? = null
 
+    private var watcher: Thread? = null
+    @Volatile private var usedAcoustic = false
+
     @Volatile private var incomingNumber: String? = null
     @Volatile private var caller = CallerInfo(null, null, false)
 
@@ -120,6 +123,7 @@ class CallService : Service() {
         runCatching { unregisterReceiver(phoneReceiver) }
         pending?.let { main.removeCallbacks(it) }
         if (sessionActive) endSession()
+        AcousticPlayer.stop()
         CallVolume.restore(this)
         worker.shutdown()
         SessionLog.add("Service stopped")
@@ -143,6 +147,7 @@ class CallService : Service() {
             TelephonyManager.CALL_STATE_IDLE -> {
                 cancelPending()
                 if (sessionActive) endSession()
+                AcousticPlayer.stop()
                 answeredByUs = false
                 incomingNumber = null
                 caller = CallerInfo(null, null, false)
@@ -189,13 +194,42 @@ class CallService : Service() {
         } catch (t: Throwable) {
             SessionLog.add("acceptRingingCall failed: ${t.message}")
         }
-        // Fallback through Shizuku if the call is still ringing shortly after.
-        main.postDelayed({
-            if (answeredByUs && !CallBridge.voipCall && lastState == TelephonyManager.CALL_STATE_RINGING) {
-                SessionLog.add("Still ringing -> Shizuku key-event fallback")
-                worker.execute { runCatching { ShizukuHelper.service?.answerWithKeyEvent() } }
+        // Some phones (Samsung especially) ignore acceptRingingCall: escalate step by step while it still rings.
+        main.postDelayed({ answerFallback(1) }, 1200)
+    }
+
+    private fun stillRingingForUs() =
+        answeredByUs && !CallBridge.voipCall && lastState == TelephonyManager.CALL_STATE_RINGING
+
+    private fun answerFallback(step: Int) {
+        if (!stillRingingForUs()) return
+        when (step) {
+            1 -> {
+                SessionLog.add("Still ringing -> CALL key through Shizuku")
+                worker.execute { runCatching { ShizukuHelper.service?.pressKey(5) } }
             }
-        }, 1500)
+            2 -> {
+                SessionLog.add("Still ringing -> headset-hook key through Shizuku")
+                worker.execute { runCatching { ShizukuHelper.service?.pressKey(79) } }
+            }
+            3 -> {
+                SessionLog.add("Still ringing -> Answer action of the phone app's notification")
+                if (!VoipAnswerService.answerDialerNotification()) {
+                    SessionLog.add("No answerable call notification found (is Notification access granted?)")
+                }
+            }
+            4 -> {
+                if (AnswerAccessibilityService.isRunning) {
+                    SessionLog.add("Still ringing -> tapping Answer through accessibility")
+                    AnswerAccessibilityService.request(6000, AnswerAccessibilityService.Mode.ANSWER)
+                } else {
+                    SessionLog.add("Could not answer: turn on the accessibility fallback in Settings > WhatsApp & Telegram calls")
+                }
+                return
+            }
+            else -> return
+        }
+        main.postDelayed({ answerFallback(step + 1) }, 1200)
     }
 
     private fun beginSession() {
@@ -220,19 +254,83 @@ class CallService : Service() {
             SessionLog.add("Greeting: $why")
             var gp: ParcelFileDescriptor? = null
             var rp: ParcelFileDescriptor? = null
+            val delayMs = Prefs.greetingDelaySec * 1000
+            val gapMs = Prefs.repeatGapSec * 1000
             try {
                 if (g != null) gp = ParcelFileDescriptor.open(g, ParcelFileDescriptor.MODE_READ_ONLY)
                 rp = ParcelFileDescriptor.open(
                     pcm,
                     ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_WRITE_ONLY or ParcelFileDescriptor.MODE_TRUNCATE
                 )
-                SessionLog.add(svc.startSession(gp, rp, Prefs.muteMic, Prefs.diagnostic, Prefs.audioMode, Prefs.outputType))
+                SessionLog.add(
+                    svc.startSession(
+                        gp, rp, Prefs.muteMic, Prefs.diagnostic, Prefs.audioMode, Prefs.outputType,
+                        delayMs, Prefs.repeatCount, gapMs
+                    )
+                )
             } catch (t: Throwable) {
                 SessionLog.add("startSession error: ${t.message}")
             } finally {
                 runCatching { gp?.close() }
                 runCatching { rp?.close() }
             }
+
+            // The phone cannot send the greeting into the call line (Samsung and some others): use the loudspeaker.
+            usedAcoustic = false
+            val st = try { svc.playState() } catch (_: Throwable) { 0 }
+            if (g != null && st == -1 && Prefs.speakerFallback) {
+                SessionLog.add("Call-line injection is not available -> playing through the loudspeaker (the caller hears it through the microphone)")
+                usedAcoustic = true
+                AcousticPlayer.start(
+                    ctx = this, pcm = g, delayMs = delayMs.toLong(), repeats = Prefs.repeatCount,
+                    gapMs = gapMs.toLong(), waitForConnect = false, tag = "Call"
+                )
+            } else if (g != null && st == -1) {
+                SessionLog.add("Call-line injection is not available and the speaker fallback is off: the greeting is not played")
+            }
+            startHangUpWatcher(svc, g != null)
+        }
+    }
+
+    /** Ends the call after the greeting has been played (when enabled in Settings). */
+    private fun startHangUpWatcher(svc: ICallAudioService, hasGreeting: Boolean) {
+        if (!Prefs.hangUpAfter) return
+        if (!hasGreeting) {
+            SessionLog.add("Hang-up after greeting: this caller has no greeting, the call is left open")
+            return
+        }
+        val acoustic = usedAcoustic
+        watcher = Thread({
+            try {
+                while (sessionActive) {
+                    val st = if (acoustic) AcousticPlayer.state else try { svc.playState() } catch (_: Throwable) { -1 }
+                    if (st == 2) {
+                        SessionLog.add("Greeting finished -> hanging up in ${Prefs.hangUpDelaySec}s")
+                        Thread.sleep(Prefs.hangUpDelaySec * 1000L)
+                        if (sessionActive) main.post { hangUp() }
+                        return@Thread
+                    }
+                    if (st == -1 || st == 0) {
+                        SessionLog.add("Greeting did not play (state $st): the call is left open")
+                        return@Thread
+                    }
+                    Thread.sleep(400)
+                }
+            } catch (_: InterruptedException) {
+            }
+        }, "hangup-watch").also { it.start() }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun hangUp() {
+        if (lastState == TelephonyManager.CALL_STATE_IDLE) return
+        var ok = false
+        try { ok = telecom.endCall() } catch (t: Throwable) { SessionLog.add("endCall failed: ${t.message}") }
+        if (ok) {
+            SessionLog.add("Call ended by the app")
+        } else {
+            SessionLog.add("endCall refused -> END key through Shizuku")
+            worker.execute { runCatching { ShizukuHelper.service?.pressKey(6) } }
         }
     }
 
@@ -278,7 +376,7 @@ class CallService : Service() {
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
         )
         val mode = if (Prefs.delayedMode) "after ${Prefs.delaySeconds}s of ringing" else "immediately"
-        val sched = if (Prefs.scheduleEnabled) " (${AnswerPolicy.fmt(Prefs.scheduleFrom)}-${AnswerPolicy.fmt(Prefs.scheduleTo)})" else ""
+        val sched = if (Prefs.scheduleGate && Prefs.schedules.any { it.enabled }) " (during schedules)" else ""
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle("Auto-answer is active")

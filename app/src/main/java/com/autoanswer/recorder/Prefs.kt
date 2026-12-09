@@ -16,6 +16,20 @@ const val NO_GREETING = "none"
 data class GreetingItem(val id: String, val name: String, val seconds: Int)
 data class NumGreeting(val number: String, val label: String, val greetingId: String)
 
+/**
+ * One time window. [days] is a bit mask (bit 0 = Monday ... bit 6 = Sunday); an overnight window belongs to the day it starts on.
+ * [greetingId]: null = no override (normal greeting rules), NO_GREETING = silent, otherwise a library greeting.
+ */
+data class Schedule(
+    val id: String,
+    val name: String,
+    val enabled: Boolean,
+    val fromMin: Int,
+    val toMin: Int,
+    val days: Int,
+    val greetingId: String?,
+)
+
 object Prefs {
     private lateinit var sp: SharedPreferences
     private var ready = false
@@ -30,16 +44,25 @@ object Prefs {
     // ---- VoIP apps
     var whatsappEnabled by mutableStateOf(false)
     var telegramEnabled by mutableStateOf(false)
+    var voipGreeting by mutableStateOf(true)          // play the greeting (through the loudspeaker) in WhatsApp/Telegram calls
 
-    // ---- schedule (minutes since midnight)
-    var scheduleEnabled by mutableStateOf(false)
-    var scheduleFrom by mutableIntStateOf(22 * 60)
-    var scheduleTo by mutableIntStateOf(7 * 60)
+    // ---- schedules
+    var scheduleGate by mutableStateOf(false)         // true = only answer while one of the enabled schedules is active
+    var schedules by mutableStateOf<List<Schedule>>(emptyList())
 
     // ---- who to answer
     var answerMode by mutableStateOf(AnswerMode.ALL)
     var excludeList by mutableStateOf<List<NumEntry>>(emptyList())
     var onlyList by mutableStateOf<List<NumEntry>>(emptyList())
+
+    // ---- greeting playback
+    var greetingDelaySec by mutableIntStateOf(0)      // 0..30: wait after answering before the greeting starts
+    var repeatCount by mutableIntStateOf(1)           // 1..10: how many times the greeting is played
+    var repeatGapSec by mutableIntStateOf(3)          // 0..30: wait between two plays
+    var hangUpAfter by mutableStateOf(false)          // end the call after the greeting finished
+    var hangUpDelaySec by mutableIntStateOf(1)        // 0..30: wait before hanging up
+    var speakerFallback by mutableStateOf(true)       // no uplink injection on this phone -> play through the loudspeaker
+    var speakerVolume by mutableIntStateOf(100)       // 20..100 %: loudspeaker greeting volume
 
     // ---- storage
     var storageMode by mutableStateOf("downloads")    // "downloads" | "tree"
@@ -72,12 +95,20 @@ object Prefs {
         diagnostic = sp.getBoolean("diag", false)
         whatsappEnabled = sp.getBoolean("wa", false)
         telegramEnabled = sp.getBoolean("tg", false)
-        scheduleEnabled = sp.getBoolean("schedOn", false)
-        scheduleFrom = sp.getInt("schedFrom", 22 * 60)
-        scheduleTo = sp.getInt("schedTo", 7 * 60)
+        voipGreeting = sp.getBoolean("voipGreeting", true)
+        scheduleGate = sp.getBoolean("schedOn", false)
+        val rawSchedules = sp.getString("schedules", null)
+        schedules = if (rawSchedules != null) schedulesFromJson(rawSchedules) else migrateSchedule()
         answerMode = runCatching { AnswerMode.valueOf(sp.getString("mode", "ALL") ?: "ALL") }.getOrDefault(AnswerMode.ALL)
         excludeList = numsFromJson(sp.getString("exclude", null))
         onlyList = numsFromJson(sp.getString("only", null))
+        greetingDelaySec = sp.getInt("gDelay", 0).coerceIn(0, 30)
+        repeatCount = sp.getInt("repeatCount", 1).coerceIn(1, 10)
+        repeatGapSec = sp.getInt("repeatGap", 3).coerceIn(0, 30)
+        hangUpAfter = sp.getBoolean("hangUp", false)
+        hangUpDelaySec = sp.getInt("hangUpDelay", 1).coerceIn(0, 30)
+        speakerFallback = sp.getBoolean("spkFallback", true)
+        speakerVolume = sp.getInt("spkVol", 100).coerceIn(20, 100)
         storageMode = sp.getString("storageMode", "downloads") ?: "downloads"
         downloadsFolder = sp.getString("dlFolder", "CallAnswer") ?: "CallAnswer"
         treeUri = sp.getString("treeUri", null)
@@ -91,6 +122,7 @@ object Prefs {
         unknownGreetingId = sp.getString("gUnknown", null)
         numberGreetings = numGreetingsFromJson(sp.getString("gNumbers", null))
         migrateLegacyGreeting(ctx)
+        if (rawSchedules == null) save()          // writes the migrated schedule list once
         ready = true
     }
 
@@ -103,12 +135,19 @@ object Prefs {
             .putBoolean("diag", diagnostic)
             .putBoolean("wa", whatsappEnabled)
             .putBoolean("tg", telegramEnabled)
-            .putBoolean("schedOn", scheduleEnabled)
-            .putInt("schedFrom", scheduleFrom)
-            .putInt("schedTo", scheduleTo)
+            .putBoolean("voipGreeting", voipGreeting)
+            .putBoolean("schedOn", scheduleGate)
+            .putString("schedules", schedulesToJson(schedules))
             .putString("mode", answerMode.name)
             .putString("exclude", numsToJson(excludeList))
             .putString("only", numsToJson(onlyList))
+            .putInt("gDelay", greetingDelaySec)
+            .putInt("repeatCount", repeatCount)
+            .putInt("repeatGap", repeatGapSec)
+            .putBoolean("hangUp", hangUpAfter)
+            .putInt("hangUpDelay", hangUpDelaySec)
+            .putBoolean("spkFallback", speakerFallback)
+            .putInt("spkVol", speakerVolume)
             .putString("storageMode", storageMode)
             .putString("dlFolder", downloadsFolder)
             .putString("treeUri", treeUri)
@@ -126,6 +165,49 @@ object Prefs {
     fun saveCallVolume() {
         sp.edit().putInt("savedVol", savedCallVolume).apply()
     }
+
+    // ------------------------------------------------------------------ schedules
+
+    fun newScheduleId(): String = "s" + System.currentTimeMillis()
+
+    /** Versions before 3.0 had one schedule (from/to) behind a switch: turn it into the first entry of the list. */
+    private fun migrateSchedule(): List<Schedule> {
+        if (!sp.getBoolean("schedOn", false)) return emptyList()
+        return listOf(
+            Schedule(
+                id = "s_legacy", name = "Schedule 1", enabled = true,
+                fromMin = sp.getInt("schedFrom", 22 * 60), toMin = sp.getInt("schedTo", 7 * 60),
+                days = Schedules.ALL_DAYS, greetingId = null
+            )
+        )
+    }
+
+    private fun schedulesToJson(l: List<Schedule>): String {
+        val a = JSONArray()
+        l.forEach {
+            val o = JSONObject().put("i", it.id).put("n", it.name).put("e", it.enabled)
+                .put("f", it.fromMin).put("t", it.toMin).put("d", it.days)
+            if (it.greetingId != null) o.put("g", it.greetingId)
+            a.put(o)
+        }
+        return a.toString()
+    }
+
+    private fun schedulesFromJson(s: String?): List<Schedule> = try {
+        val a = JSONArray(s ?: "[]")
+        (0 until a.length()).map { i ->
+            val o = a.getJSONObject(i)
+            Schedule(
+                id = o.optString("i", "s$i"),
+                name = o.optString("n", "Schedule"),
+                enabled = o.optBoolean("e", true),
+                fromMin = o.optInt("f", 0),
+                toMin = o.optInt("t", 0),
+                days = o.optInt("d", Schedules.ALL_DAYS),
+                greetingId = if (o.has("g")) o.optString("g") else null,
+            )
+        }
+    } catch (_: Throwable) { emptyList() }
 
     // ------------------------------------------------------------------ greetings library
 
@@ -148,6 +230,7 @@ object Prefs {
         if (unknownGreetingId == id) unknownGreetingId = null
         val fallback = defaultGreetingId ?: NO_GREETING
         numberGreetings = numberGreetings.map { if (it.greetingId == id) it.copy(greetingId = fallback) else it }
+        schedules = schedules.map { if (it.greetingId == id) it.copy(greetingId = null) else it }
         save()
     }
 
