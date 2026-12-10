@@ -79,34 +79,6 @@ object Callers {
         return CallerInfo(number, name, contact)
     }
 
-    private fun isSavedName(ctx: Context, name: String): Boolean = try {
-        ctx.contentResolver.query(
-            ContactsContract.Contacts.CONTENT_URI,
-            arrayOf(ContactsContract.Contacts._ID),
-            "${ContactsContract.Contacts.DISPLAY_NAME} = ? COLLATE NOCASE",
-            arrayOf(name), null
-        )?.use { it.moveToFirst() } ?: false
-    } catch (_: Throwable) { false }
-
-    /** VoIP calls (WhatsApp/Telegram): only a notification text is available, either a name or a number. */
-    fun resolveVoip(ctx: Context, candidates: List<String>): CallerInfo {
-        var number: String? = null
-        var name: String? = null
-        var contact = false
-        for (c in candidates) {
-            if (isNumberLike(c)) {
-                val n = normalize(c)
-                if (number == null) number = n
-                val info = resolveNumber(ctx, n)
-                if (info.isContact) { contact = true; name = info.name ?: name; break }
-            } else if (hasContacts(ctx) && c.length <= 60 && isSavedName(ctx, c)) {
-                contact = true; name = c; break
-            }
-        }
-        if (name == null) name = candidates.firstOrNull { !isNumberLike(it) }
-        return CallerInfo(number, name, contact, candidates)
-    }
-
     fun matches(e: NumEntry, c: CallerInfo): Boolean {
         val en = e.number
         if (en.isNotBlank()) {
@@ -178,6 +150,48 @@ object Schedules {
     fun summary(s: Schedule): String = "${daysLabel(s.days)} · ${fmt(s.fromMin)}-${fmt(s.toMin)}"
 }
 
+/** Per-number configurations (first enabled match wins). */
+object Rules {
+    private fun targetMatches(r: Rule, c: CallerInfo): Boolean = when (r.target) {
+        RuleTarget.NUMBERS -> r.numbers.any { Callers.matches(it, c) }
+        RuleTarget.CONTACTS -> c.isContact
+        RuleTarget.UNKNOWN -> !c.isContact
+        RuleTarget.EVERYONE -> true
+    }
+
+    fun matching(c: CallerInfo): Rule? {
+        if (!Prefs.rulesEnabled) return null
+        val cal = Calendar.getInstance()
+        return Prefs.rules.firstOrNull { r ->
+            r.enabled && targetMatches(r, c) &&
+                (!r.timed || Schedules.isActive(Schedule(r.id, r.name, true, r.fromMin, r.toMin, r.days, null), cal))
+        }
+    }
+
+    fun summary(r: Rule): String {
+        val who = when (r.target) {
+            RuleTarget.NUMBERS -> when {
+                r.numbers.isEmpty() -> "no numbers yet"
+                r.numbers.size == 1 -> r.numbers[0].label.ifBlank { r.numbers[0].number }
+                else -> "${r.numbers[0].label.ifBlank { r.numbers[0].number }} +${r.numbers.size - 1}"
+            }
+            else -> r.target.title
+        }
+        val parts = ArrayList<String>()
+        parts.add(who)
+        parts.add(r.action.title)
+        if (r.greetingId != null) {
+            parts.add(
+                if (r.greetingId == NO_GREETING) "no greeting"
+                else "greeting: " + (Prefs.greetings.firstOrNull { it.id == r.greetingId }?.name ?: "missing")
+            )
+        }
+        if (r.delaySec != null) parts.add("after ${r.delaySec}s")
+        if (r.timed) parts.add("${Schedules.daysLabel(r.days)} ${Schedules.fmt(r.fromMin)}-${Schedules.fmt(r.toMin)}")
+        return parts.joinToString(" · ")
+    }
+}
+
 object AnswerPolicy {
     data class Decision(val answer: Boolean, val reason: String)
 
@@ -210,9 +224,10 @@ object AnswerPolicy {
 }
 
 object GreetingResolver {
-    /** Picks the greeting: specific number > active schedule > contacts/unknown group > default. null file = no greeting. */
-    fun resolve(ctx: Context, c: CallerInfo): Pair<File?, String> {
+    /** Picks the greeting: matching rule > specific number > active schedule > contacts/unknown group > default. null file = no greeting. */
+    fun resolve(ctx: Context, c: CallerInfo, rule: Rule? = null): Pair<File?, String> {
         val chain = ArrayList<Pair<String, String?>>()
+        if (rule != null && rule.greetingId != null) chain.add("rule \"${rule.name}\"" to rule.greetingId)
         Prefs.numberGreetings.firstOrNull { Callers.matches(NumEntry(it.number, it.label), c) }?.let {
             chain.add("number rule (${it.label.ifBlank { it.number }})" to it.greetingId)
         }

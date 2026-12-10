@@ -38,6 +38,7 @@ class CallAudioService : ICallAudioService.Stub() {
         const val RATE = 16000
         private const val USAGE_CALL_ASSISTANT = 17
         private const val CALL_REDIRECT_PSTN = 1
+        private const val SRC_VOICE_UPLINK = 2
         private const val SRC_VOICE_DOWNLINK = 3
         private const val SRC_VOICE_CALL = 4
     }
@@ -45,7 +46,9 @@ class CallAudioService : ICallAudioService.Stub() {
     @Volatile private var running = false
     @Volatile private var recordedSamples = 0L
     @Volatile private var peak = 0
-    @Volatile private var playStateValue = 0          // 0 idle/no greeting, 1 waiting/playing, 2 finished, -1 not playable
+    @Volatile private var playStateValue = 0          // 0 idle/no greeting, 1 waiting/playing, 2 finished, 3 paused, -1 not playable
+    @Volatile private var playGen = 0                 // bumped to stop the current play thread (restart / other greeting / stop)
+    @Volatile private var paused = false
     @Volatile private var injectStatus = "none"
 
     private var audioMgr: AudioManager? = null
@@ -53,7 +56,13 @@ class CallAudioService : ICallAudioService.Stub() {
     private var track: AudioTrack? = null
     private var rec: AudioRecord? = null
     private var mixGreeting = true
-    private val starts = CopyOnWriteArrayList<Long>()  // recorded-sample position at which each play of the greeting started
+    private var rec2: AudioRecord? = null              // second recorder when both sides are captured separately
+    private var sessMuteMic = false
+    private var sessOutputType = -1
+
+    /** One chunk of greeting audio sent into the call, kept so a caller-only recording can be mixed with it. */
+    private class Seg(val startRec: Long, val data: ShortArray, val off: Int, val len: Int)
+    private val segs = CopyOnWriteArrayList<Seg>()
     private var out: FileOutputStream? = null
     private var outPfd: ParcelFileDescriptor? = null
     private var recThread: Thread? = null
@@ -91,7 +100,8 @@ class CallAudioService : ICallAudioService.Stub() {
         outputType: Int,
         startDelayMs: Int,
         repeatCount: Int,
-        repeatGapMs: Int
+        repeatGapMs: Int,
+        bothSides: Boolean
     ): String {
         stopInternal()
         val r = StringBuilder()
@@ -103,70 +113,119 @@ class CallAudioService : ICallAudioService.Stub() {
             outPfd = recordingPcm
             out = recordingPcm?.let { FileOutputStream(it.fileDescriptor) }
             recordedSamples = 0; peak = 0
-            starts.clear()
+            segs.clear()
             playStateValue = 0
+            paused = false
             running = true
+            sessMuteMic = muteMic
+            sessOutputType = outputType
             expectedType = if (outputType > 0) outputType else AudioDeviceInfo.TYPE_TELEPHONY
-            val repeats = repeatCount.coerceIn(1, 10)
 
-            note("greeting=${greeting.size / RATE.toFloat()}s start delay=${startDelayMs}ms repeat=${repeats}x gap=${repeatGapMs}ms")
+            note("greeting=${greeting.size / RATE.toFloat()}s start delay=${startDelayMs}ms repeat=${repeatCount}x gap=${repeatGapMs}ms recording=${recordingPcm != null} bothSides=$bothSides")
             applyMode(am, audioMode) { note(it) }
 
-            // ---- recorder: downlink extraction -> VOICE_DOWNLINK -> VOICE_CALL
-            val recFmt = AudioFormat.Builder()
-                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                .setSampleRate(RATE)
-                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
-                .build()
-            val recCandidates = listOf<Triple<String, () -> AudioRecord, Boolean>>(
-                Triple("AudioManager.getCallDownlinkExtractionAudioRecord", { recordViaManager(am, recFmt) }, true),
-                Triple("AudioSource.VOICE_DOWNLINK", { recordManual(ctx, recFmt, SRC_VOICE_DOWNLINK) }, true),
-                Triple("AudioSource.VOICE_CALL", { recordManual(ctx, recFmt, SRC_VOICE_CALL) }, false),
-            )
-            val ordered = if (diagnostic) {
-                note("DIAGNOSTIC: capturing with VOICE_CALL, greeting NOT mixed in. Greeting audible in the file = it reached the call line.")
-                recCandidates.sortedBy { if (it.first.contains("VOICE_CALL")) 0 else 1 }
-            } else recCandidates
-            for ((name, make, mix) in ordered) {
-                try {
-                    val ar = make()
-                    ar.startRecording()
-                    if (ar.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
-                        ar.release(); note("recorder $name: did not start"); continue
-                    }
-                    rec = ar; mixGreeting = mix
-                    note("recorder=$name")
-                    break
-                } catch (t: Throwable) { note("recorder $name failed: ${t.root()}") }
-            }
-            if (rec == null) note("WARNING: no call recorder could be created on this device")
-            // Recording starts now; the injection below may take a moment to route.
-            rec?.let { ar -> recThread = Thread({ recordLoop(ar) }, "rec").also { it.start() } }
+            if (recordingPcm != null) startRecorders(am, ctx, bothSides, diagnostic) { note(it) }
 
-            // ---- uplink injection (never speaker/mic unless the advanced output type says so)
-            val interceptable = try {
-                AudioManager::class.java.getMethod("isPstnCallAudioInterceptable").invoke(am).toString()
-            } catch (_: Throwable) { "unknown" }
-            injectStatus = "none"
-            if (greeting.isNotEmpty() && interceptable == "false") {
-                note("pstnCallAudioInterceptable=false -> this phone cannot inject audio into the call line")
-                injectStatus = "unsupported"
-                playStateValue = -1
-            } else if (greeting.isNotEmpty()) {
-                track = openUplink(am, ctx, RATE, 1, outputType) { note(it) }
-                if (track == null) {
-                    note("WARNING: could not route to output type $expectedType -> greeting NOT played on the call line")
-                    injectStatus = "BLOCKED: not routed to output type $expectedType; nothing was played"
-                    playStateValue = -1
-                } else {
-                    note("injector ready (output type $expectedType)")
-                    playStateValue = 1            // set here, not in the thread, so the app never sees a gap
+            if (greeting.isNotEmpty()) beginPlayback(startDelayMs, repeatCount.coerceIn(1, 10), repeatGapMs) { note(it) }
+        } catch (t: Throwable) {
+            note("startSession error: ${t.root()}")
+        }
+        return r.toString().trim()
+    }
+
+    /** Picks the best recorder this phone offers. [bothSides] = caller and this phone's own voice. */
+    private fun startRecorders(am: AudioManager, ctx: Context, bothSides: Boolean, diagnostic: Boolean, note: (String) -> Unit) {
+        val recFmt = AudioFormat.Builder()
+            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+            .setSampleRate(RATE)
+            .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+            .build()
+
+        class Cand(val name: String, val make: () -> Pair<AudioRecord, AudioRecord?>, val mix: Boolean)
+        val cands = ArrayList<Cand>()
+        fun single(name: String, mix: Boolean, mk: () -> AudioRecord) { cands.add(Cand(name, { Pair(mk(), null) }, mix)) }
+
+        if (diagnostic) {
+            note("DIAGNOSTIC: capturing with VOICE_CALL, greeting NOT mixed in. Greeting audible in the file = it reached the call line.")
+            single("AudioSource.VOICE_CALL", false) { recordManual(ctx, recFmt, SRC_VOICE_CALL) }
+            single("AudioSource.VOICE_DOWNLINK", true) { recordManual(ctx, recFmt, SRC_VOICE_DOWNLINK) }
+        } else if (bothSides) {
+            // Plain capture sources only: the call-redirection extraction API could mute the other party on this phone.
+            single("AudioSource.VOICE_CALL (both sides)", false) { recordManual(ctx, recFmt, SRC_VOICE_CALL) }
+            cands.add(Cand(
+                "VOICE_DOWNLINK + VOICE_UPLINK (both sides)",
+                { Pair(recordManual(ctx, recFmt, SRC_VOICE_DOWNLINK), recordManual(ctx, recFmt, SRC_VOICE_UPLINK)) },
+                false
+            ))
+            single("AudioSource.VOICE_DOWNLINK (caller only)", true) { recordManual(ctx, recFmt, SRC_VOICE_DOWNLINK) }
+        } else {
+            single("AudioManager.getCallDownlinkExtractionAudioRecord", true) { recordViaManager(am, recFmt) }
+            single("AudioSource.VOICE_DOWNLINK", true) { recordManual(ctx, recFmt, SRC_VOICE_DOWNLINK) }
+            single("AudioSource.VOICE_CALL", false) { recordManual(ctx, recFmt, SRC_VOICE_CALL) }
+        }
+
+        for (c in cands) {
+            var a: AudioRecord? = null
+            var b: AudioRecord? = null
+            try {
+                val pair = c.make()
+                a = pair.first
+                b = pair.second
+                a.startRecording()
+                b?.startRecording()
+                val bad = a.recordingState != AudioRecord.RECORDSTATE_RECORDING ||
+                    (b != null && b.recordingState != AudioRecord.RECORDSTATE_RECORDING)
+                if (bad) {
+                    runCatching { a.release() }; runCatching { b?.release() }
+                    note("recorder ${c.name}: did not start")
+                    continue
                 }
+                rec = a; rec2 = b; mixGreeting = c.mix
+                note("recorder=${c.name}")
+                break
+            } catch (t: Throwable) {
+                runCatching { a?.release() }; runCatching { b?.release() }
+                note("recorder ${c.name} failed: ${t.root()}")
             }
+        }
+        val first = rec
+        if (first == null) {
+            note("WARNING: no call recorder could be created on this device")
+        } else {
+            val second = rec2
+            recThread = Thread({ recordLoop(first, second) }, "rec").also { it.start() }
+        }
+    }
 
-            // The phone microphone is muted only when the greeting really goes through the call line. When it does not
-            // (speaker fallback in the app), the microphone must stay open so the caller can hear the loudspeaker.
-            if (muteMic && track != null) {
+    /**
+     * Opens the uplink track if needed and starts the play thread. Caller must hold the service lock.
+     * The phone microphone is muted only when the greeting really goes through the call line, and only for
+     * automatic sessions; otherwise the microphone stays open (own voice in an ongoing call, speaker fallback).
+     */
+    private fun beginPlayback(delayMs: Int, repeats: Int, gapMs: Int, note: (String) -> Unit) {
+        playGen++
+        val am = audioManager()
+        val ctx = ShellEnv.context
+        if (greeting.isEmpty()) { playStateValue = 0; return }
+        val interceptable = try {
+            AudioManager::class.java.getMethod("isPstnCallAudioInterceptable").invoke(am).toString()
+        } catch (_: Throwable) { "unknown" }
+        if (interceptable == "false") {
+            note("pstnCallAudioInterceptable=false -> this phone cannot inject audio into the call line")
+            injectStatus = "unsupported"
+            playStateValue = -1
+            return
+        }
+        if (track == null) {
+            track = openUplink(am, ctx, RATE, 1, sessOutputType) { note(it) }
+            if (track == null) {
+                note("WARNING: could not route to output type $expectedType -> greeting NOT played on the call line")
+                injectStatus = "BLOCKED: not routed to output type $expectedType; nothing was played"
+                playStateValue = -1
+                return
+            }
+            note("injector ready (output type $expectedType)")
+            if (sessMuteMic && !micChanged) {
                 try {
                     micWasMuted = am.isMicrophoneMute
                     am.isMicrophoneMute = true
@@ -174,14 +233,44 @@ class CallAudioService : ICallAudioService.Stub() {
                     note("microphone muted")
                 } catch (t: Throwable) { note("mic mute failed: ${t.root()}") }
             }
+        } else {
+            runCatching { track?.pause(); track?.flush(); track?.play() }     // drop what is still queued
+        }
+        val t = track ?: return
+        val g = playGen
+        paused = false
+        playStateValue = 1            // set here, not in the thread, so the app never sees a gap
+        playThread = Thread({ playLoop(t, delayMs, repeats, gapMs, g) }, "play").also { it.start() }
+    }
 
-            track?.let { t ->
-                playThread = Thread({ playLoop(t, startDelayMs, repeats, repeatGapMs) }, "play").also { it.start() }
-            }
+    @Synchronized
+    override fun playGreeting(greetingPcm: ParcelFileDescriptor?, startDelayMs: Int, repeatCount: Int, repeatGapMs: Int): String {
+        val r = StringBuilder()
+        fun note(s: String) { r.append(s).append('\n') }
+        if (!running) return "no active session"
+        try {
+            playGen++                                  // stop the previous play thread first
+            greeting = greetingPcm?.let { readPcm(it) } ?: ShortArray(0)
+            note("play greeting ${greeting.size / RATE.toFloat()}s from the start")
+            beginPlayback(startDelayMs, repeatCount.coerceIn(1, 10), repeatGapMs) { note(it) }
         } catch (t: Throwable) {
-            note("startSession error: ${t.root()}")
+            note("playGreeting error: ${t.root()}")
         }
         return r.toString().trim()
+    }
+
+    override fun pauseGreeting() {
+        if (playStateValue != 1) return
+        paused = true
+        playStateValue = 3
+        runCatching { track?.pause() }
+    }
+
+    override fun resumeGreeting() {
+        if (playStateValue != 3) return
+        paused = false
+        playStateValue = 1
+        runCatching { track?.play() }
     }
 
     @Synchronized
@@ -442,21 +531,29 @@ class CallAudioService : ICallAudioService.Stub() {
 
     // ---------------------------------------------------------------- loops
 
-    private fun recordLoop(ar: AudioRecord) {
+    private fun recordLoop(ar: AudioRecord, ar2: AudioRecord?) {
         val buf = ShortArray(RATE / 10)
+        val buf2 = if (ar2 != null) ShortArray(RATE / 10) else null
         val bytes = ByteArray(buf.size * 2)
         while (running) {
             val n = try { ar.read(buf, 0, buf.size) } catch (_: Throwable) { -1 }
             if (n < 0) break
             if (n == 0) continue
-            if (mixGreeting && starts.isNotEmpty()) {
-                for (gs in starts) {
-                    val base = recordedSamples - gs
-                    if (base >= greeting.size || base + n <= 0) continue
+            if (ar2 != null && buf2 != null) {          // both sides captured separately: add them
+                val n2 = try { ar2.read(buf2, 0, n) } catch (_: Throwable) { -1 }
+                for (i in 0 until max(n2, 0)) {
+                    val sum = buf[i] + buf2[i]
+                    buf[i] = max(-32768, min(32767, sum)).toShort()
+                }
+            }
+            if (mixGreeting && segs.isNotEmpty()) {
+                for (sg in segs) {
+                    val base = recordedSamples - sg.startRec
+                    if (base >= sg.len || base + n <= 0) continue
                     for (i in 0 until n) {
                         val gi = base + i
-                        if (gi >= 0 && gi < greeting.size) {
-                            val sum = buf[i] + greeting[gi.toInt()]
+                        if (gi >= 0 && gi < sg.len) {
+                            val sum = buf[i] + sg.data[sg.off + gi.toInt()]
                             buf[i] = max(-32768, min(32767, sum)).toShort()
                         }
                     }
@@ -473,43 +570,53 @@ class CallAudioService : ICallAudioService.Stub() {
         }
     }
 
-    /** Sleeps up to [ms] but returns false as soon as the session is stopped. */
-    private fun sleepWhileRunning(ms: Long): Boolean {
+    private fun alive(g: Int) = running && g == playGen
+
+    /** Sleeps up to [ms]; time does not count while paused. Returns false when this play thread must stop. */
+    private fun sleepAlive(ms: Long, g: Int): Boolean {
         var left = ms
         while (left > 0) {
-            if (!running) return false
+            if (!alive(g)) return false
+            if (paused) { Thread.sleep(50); continue }
             val step = min(100L, left)
             Thread.sleep(step)
             left -= step
         }
-        return running
+        return alive(g)
     }
 
     /**
      * The track was already verified (routed + playing at volume 0) by openUplink.
      * Waits the start delay, then plays the greeting [repeats] times with [gapMs] between plays.
+     * [g] identifies this thread: restart / another greeting / end of session make [alive] false and it exits.
      */
-    private fun playLoop(t: AudioTrack, delayMs: Int, repeats: Int, gapMs: Int) {
+    private fun playLoop(t: AudioTrack, delayMs: Int, repeats: Int, gapMs: Int, g: Int) {
+        val data = greeting
         try {
             injectStatus = "waiting ${delayMs}ms before the greeting"
-            if (!sleepWhileRunning(delayMs.toLong())) return
+            if (!sleepAlive(delayMs.toLong(), g)) return
             t.setVolume(1f)
             val drainMs = t.bufferSizeInFrames.toLong() * 1000 / RATE + 300     // upper bound for the queued audio to leave
             for (n in 1..repeats) {
-                if (!running) return
-                starts.add(recordedSamples)
+                if (!alive(g)) return
                 injectStatus = "uplink OK (output type $expectedType), greeting $n/$repeats"
                 var off = 0
-                while (running && off < greeting.size) {
-                    val w = t.write(greeting, off, min(RATE / 10, greeting.size - off))
+                while (alive(g) && off < data.size) {
+                    if (paused) { Thread.sleep(50); continue }
+                    val len = min(RATE / 10, data.size - off)
+                    segs.add(Seg(recordedSamples, data, off, len))
+                    val w = t.write(data, off, len)
                     if (w < 0) break
                     off += w
                 }
-                if (!sleepWhileRunning(drainMs)) return
-                if (n < repeats && !sleepWhileRunning(gapMs.toLong())) return
+                segs.removeIf { it.startRec + RATE * 8L < recordedSamples }
+                if (!sleepAlive(drainMs, g)) return
+                if (n < repeats && !sleepAlive(gapMs.toLong(), g)) return
             }
-            injectStatus = "uplink OK (output type $expectedType), greeting done"
-            if (running) playStateValue = 2
+            if (alive(g)) {
+                injectStatus = "uplink OK (output type $expectedType), greeting done"
+                playStateValue = 2
+            }
         } catch (_: Throwable) {
         }
     }
@@ -519,12 +626,17 @@ class CallAudioService : ICallAudioService.Stub() {
     private fun stopInternal(): String {
         val wasRunning = running
         running = false
+        playGen++
+        paused = false
         runCatching { rec?.stop() }
+        runCatching { rec2?.stop() }
         runCatching { recThread?.join(2000) }
         runCatching { playThread?.join(2000) }
         runCatching { track?.stop() }
         runCatching { track?.release() }
         runCatching { rec?.release() }
+        runCatching { rec2?.release() }
+        rec2 = null
         track = null; rec = null; recThread = null; playThread = null
         if (micChanged) {
             runCatching { audioMgr?.isMicrophoneMute = micWasMuted }

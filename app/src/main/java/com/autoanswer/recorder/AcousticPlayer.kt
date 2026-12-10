@@ -16,52 +16,66 @@ import kotlin.math.roundToInt
 /**
  * Plays a greeting through the phone's loudspeaker so that the caller hears it through the microphone.
  *
- * Used where nothing can be injected into the call line:
- *  - WhatsApp / Telegram calls (their audio is not reachable by other apps), and
- *  - phones that cannot inject into a normal call (Samsung and some others), when the speaker fallback is on.
- *
- * It uses the ALARM usage because Android mutes ordinary media playback while a phone call is active.
- * The alarm volume is raised for the greeting and restored afterwards. Supports a start delay and repeats.
+ * Used only on phones that cannot inject audio into the call line (many Samsung phones), when the
+ * loudspeaker fallback is switched on. It uses the ALARM usage because Android mutes ordinary media
+ * playback while a phone call is active. The alarm volume is raised for the greeting and restored afterwards.
+ * Supports a start delay, repeats, pause / resume and restart.
  */
 object AcousticPlayer {
     private const val RATE = 16000
 
-    /** 0 idle, 1 waiting/playing, 2 finished, -1 failed. */
+    /** 0 idle, 1 waiting/playing, 2 finished, 3 paused, -1 failed. */
     @Volatile var state = 0
         private set
 
     @Volatile private var gen = 0
+    @Volatile private var paused = false
+    @Volatile private var currentTrack: AudioTrack? = null
+
+    // Alarm volume bookkeeping: several play sessions can overlap (a new greeting replaces the old one),
+    // the original volume is put back only when the last one has ended.
+    private var activeSessions = 0
+    private var savedAlarm = -1
 
     @Synchronized
-    fun start(
-        ctx: Context,
-        pcm: File,
-        delayMs: Long,
-        repeats: Int,
-        gapMs: Long,
-        waitForConnect: Boolean,
-        tag: String,
-        onFinished: (() -> Unit)? = null,
-    ) {
+    fun start(ctx: Context, pcm: File, delayMs: Long, repeats: Int, gapMs: Long, tag: String) {
         val myGen = ++gen
         state = 1
+        paused = false
         val app = ctx.applicationContext
-        Thread({ playSession(app, pcm, delayMs, repeats.coerceAtLeast(1), gapMs, waitForConnect, tag, myGen, onFinished) }, "acoustic").start()
+        Thread({ playSession(app, pcm, delayMs, repeats.coerceAtLeast(1), gapMs, tag, myGen) }, "acoustic").start()
     }
 
-    /** Stops playback (also ends any wait). Safe to call at any time. */
+    /** Stops playback and any wait. Safe to call at any time. */
     @Synchronized
     fun stop() {
         gen++
-        if (state == 1) state = 0
+        paused = false
+        if (state == 1 || state == 3) state = 0
+    }
+
+    fun pause() {
+        if (state != 1) return
+        paused = true
+        state = 3
+        runCatching { currentTrack?.pause() }
+    }
+
+    fun resume() {
+        if (state != 3) return
+        paused = false
+        state = 1
+        runCatching { currentTrack?.play() }
     }
 
     private fun alive(g: Int) = g == gen
 
+    /** Sleeps up to [ms]; paused time does not count. */
     private fun sleepAlive(ms: Long, g: Int): Boolean {
         var left = ms
         while (left > 0) {
             if (!alive(g)) return false
+            if (paused) { Thread.sleep(50); continue }
             val step = min(100L, left)
             Thread.sleep(step)
             left -= step
@@ -76,13 +90,10 @@ object AcousticPlayer {
         return sa
     }
 
-    private fun playSession(
-        ctx: Context, pcm: File, delayMs: Long, repeats: Int, gapMs: Long,
-        waitForConnect: Boolean, tag: String, g: Int, onFinished: (() -> Unit)?
-    ) {
+    private fun playSession(ctx: Context, pcm: File, delayMs: Long, repeats: Int, gapMs: Long, tag: String, g: Int) {
         val am = ctx.getSystemService(AudioManager::class.java)
         var track: AudioTrack? = null
-        var prevVol = -1
+        var counted = false
         try {
             val samples = readPcm(pcm)
             if (samples.isEmpty()) {
@@ -90,24 +101,14 @@ object AcousticPlayer {
                 if (alive(g)) state = -1
                 return
             }
-
-            if (waitForConnect) {
-                // A WhatsApp / Telegram call switches the phone to communication mode once the audio is really connected.
-                var seen = false
-                val end = System.currentTimeMillis() + 12000
-                while (alive(g) && System.currentTimeMillis() < end) {
-                    val m = am.mode
-                    if (m == AudioManager.MODE_IN_COMMUNICATION || m == AudioManager.MODE_IN_CALL) { seen = true; break }
-                    Thread.sleep(200)
-                }
-                if (!alive(g)) return
-                SessionLog.add("$tag: " + if (seen) "call audio connected" else "call audio not detected, playing anyway")
-            }
-
             if (!sleepAlive(delayMs, g)) return
 
             val maxV = am.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-            prevVol = am.getStreamVolume(AudioManager.STREAM_ALARM)
+            synchronized(this) {
+                if (activeSessions == 0) savedAlarm = am.getStreamVolume(AudioManager.STREAM_ALARM)
+                activeSessions++
+                counted = true
+            }
             val wanted = (maxV * Prefs.speakerVolume / 100f).roundToInt().coerceIn(1, maxV)
             runCatching { am.setStreamVolume(AudioManager.STREAM_ALARM, wanted, 0) }
 
@@ -128,6 +129,7 @@ object AcousticPlayer {
                 .setBufferSizeInBytes(max(minBuf * 4, 16384))
                 .build()
             track = t
+            currentTrack = t
             am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
                 .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                 ?.let { runCatching { t.setPreferredDevice(it) } }
@@ -140,6 +142,7 @@ object AcousticPlayer {
                 if (!alive(g)) return
                 var off = 0
                 while (alive(g) && off < samples.size) {
+                    if (paused) { Thread.sleep(50); continue }
                     val w = t.write(samples, off, min(RATE / 10, samples.size - off))
                     if (w < 0) break
                     off += w
@@ -150,15 +153,23 @@ object AcousticPlayer {
             if (alive(g)) {
                 state = 2
                 SessionLog.add("$tag: greeting finished")
-                onFinished?.invoke()
             }
         } catch (t: Throwable) {
             SessionLog.add("$tag: speaker playback failed: ${t.javaClass.simpleName}: ${t.message}")
             if (alive(g)) state = -1
         } finally {
+            if (currentTrack === track) currentTrack = null
             runCatching { track?.stop() }
             runCatching { track?.release() }
-            if (prevVol >= 0) runCatching { am.setStreamVolume(AudioManager.STREAM_ALARM, prevVol, 0) }
+            if (counted) {
+                synchronized(this) {
+                    activeSessions--
+                    if (activeSessions == 0 && savedAlarm >= 0) {
+                        runCatching { am.setStreamVolume(AudioManager.STREAM_ALARM, savedAlarm, 0) }
+                        savedAlarm = -1
+                    }
+                }
+            }
         }
     }
 }

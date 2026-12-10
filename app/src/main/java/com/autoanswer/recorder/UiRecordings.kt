@@ -64,12 +64,25 @@ import kotlin.concurrent.thread
 
 private val NAME_RX = Regex("""^call_(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})(?:_(.+))?\.wav$""")
 
+/** "in" / "out" and the number from the file name tag -> "Incoming 0501234567", "Outgoing". */
+private fun prettyTag(raw: String): String? {
+    if (raw.isEmpty()) return null
+    val parts = raw.split("_", limit = 2)
+    val dir = when (parts[0]) {
+        "in" -> "Incoming"
+        "out" -> "Outgoing"
+        else -> null
+    }
+    val who = if (dir == null) raw else parts.getOrNull(1).orEmpty()
+    return listOfNotNull(dir, who.ifEmpty { null }).joinToString(" ").ifEmpty { null }
+}
+
 /** "2025-12-03  15:30:05" and an optional caller tag, taken from the file name (falls back to the modified time). */
 private fun titleOf(r: Rec): Pair<String, String?> {
     val m = NAME_RX.matchEntire(r.name)
     if (m != null) {
         val g = m.groupValues
-        return "${g[1]}-${g[2]}-${g[3]}  ${g[4]}:${g[5]}:${g[6]}" to g[7].ifEmpty { null }
+        return "${g[1]}-${g[2]}-${g[3]}  ${g[4]}:${g[5]}:${g[6]}" to prettyTag(g[7])
     }
     return SimpleDateFormat("yyyy-MM-dd  HH:mm:ss", Locale.US).format(Date(r.modified)) to null
 }

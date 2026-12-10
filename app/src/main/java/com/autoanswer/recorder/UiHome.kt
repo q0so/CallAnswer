@@ -60,7 +60,7 @@ fun HomeTab(a: Actions, tick: Int, openGreetings: () -> Unit) {
 }
 
 private fun summaryLine(): String {
-    val who = Prefs.answerMode.title
+    val who = if (Prefs.manualOnly) "Manual mode" else Prefs.answerMode.title
     val whenText = if (Prefs.delayedMode) "after ${Prefs.delaySeconds}s" else "immediately"
     val active = Prefs.schedules.count { it.enabled }
     val sched = when {

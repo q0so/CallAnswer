@@ -11,12 +11,13 @@ interface ICallAudioService {
 
     // Starts uplink greeting injection + call recording. Returns a human readable report.
     // greetingPcm: 16 kHz mono 16-bit little-endian PCM (read side), may be null = no greeting
-    // recordingPcm: where raw 16 kHz mono 16-bit PCM of the call is written
+    // recordingPcm: where raw 16 kHz mono 16-bit PCM of the call is written; null = do not record
+    // bothSides: record the other party AND this phone's side (voice-call source), not only the caller
     // audioMode: -1 = leave alone, 2 = MODE_IN_CALL, 3 = MODE_IN_COMMUNICATION
     // outputType: -1 = automatic (telephony), otherwise the AudioDeviceInfo type to pin the injection track to
     // startDelayMs: wait this long before the greeting starts; repeatCount: how many times it is played (>= 1);
     // repeatGapMs: wait between two plays.
-    String startSession(in ParcelFileDescriptor greetingPcm, in ParcelFileDescriptor recordingPcm, boolean muteMic, boolean diagnostic, int audioMode, int outputType, int startDelayMs, int repeatCount, int repeatGapMs) = 2;
+    String startSession(in ParcelFileDescriptor greetingPcm, in ParcelFileDescriptor recordingPcm, boolean muteMic, boolean diagnostic, int audioMode, int outputType, int startDelayMs, int repeatCount, int repeatGapMs, boolean bothSides) = 2;
 
     // Stops everything and returns a short summary.
     String stopSession() = 3;
@@ -27,7 +28,13 @@ interface ICallAudioService {
     // ~5 s test during an active call: injects a tone and checks whether it appears in the call uplink.
     String selfTest(boolean muteMic, int audioMode, int outputType) = 5;
 
-    // Greeting state: 0 = no greeting / idle, 1 = waiting or playing, 2 = finished, -1 = could not be played (injection unsupported or blocked).
+    // (Re)starts the greeting inside a running session, from the beginning, replacing whatever is playing.
+    // Used by the call-controls notification (play again / another greeting) on any call.
+    String playGreeting(in ParcelFileDescriptor greetingPcm, int startDelayMs, int repeatCount, int repeatGapMs) = 10;
+    void pauseGreeting() = 11;
+    void resumeGreeting() = 12;
+
+    // Greeting state: 0 = no greeting / idle, 1 = waiting or playing, 2 = finished, 3 = paused, -1 = could not be played (injection unsupported or blocked).
     int playState() = 7;
 
     // Sends one key event with shell privileges (answer / end call fallbacks, for example on Samsung).

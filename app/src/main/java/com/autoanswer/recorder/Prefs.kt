@@ -30,6 +30,46 @@ data class Schedule(
     val greetingId: String?,
 )
 
+enum class RecordMode(val title: String, val desc: String) {
+    OFF("Do not record", "No recordings are made"),
+    APP_ANSWERED("Calls the app answers", "Only calls answered automatically by this app"),
+    ALL("All calls", "Incoming, outgoing and ongoing calls, including the ones you answer or make yourself"),
+}
+
+enum class RuleTarget(val title: String) {
+    NUMBERS("Specific numbers"),
+    CONTACTS("Saved contacts"),
+    UNKNOWN("Unknown numbers"),
+    EVERYONE("Everyone"),
+}
+
+enum class RuleAction(val title: String, val desc: String) {
+    DEFAULT("Normal behaviour", "Follow the general settings"),
+    ANSWER("Answer", "Answer even if the general rules would not"),
+    REJECT("Reject", "Hang up while it rings"),
+    RING("Leave ringing", "Do nothing, the phone just rings"),
+    MANUAL("Manual only", "Nothing automatic; only the call-controls notification appears"),
+}
+
+/**
+ * A per-number configuration. The first enabled rule that matches an incoming call decides what happens:
+ * the action, which greeting is played and after how many seconds. [timed] limits it to certain days / hours.
+ */
+data class Rule(
+    val id: String,
+    val name: String,
+    val enabled: Boolean,
+    val target: RuleTarget,
+    val numbers: List<NumEntry>,
+    val action: RuleAction,
+    val greetingId: String?,          // null = normal greeting rules, NO_GREETING = silent, otherwise a library greeting
+    val delaySec: Int?,               // null = the general start delay
+    val timed: Boolean,
+    val days: Int,
+    val fromMin: Int,
+    val toMin: Int,
+)
+
 object Prefs {
     private lateinit var sp: SharedPreferences
     private var ready = false
@@ -41,10 +81,16 @@ object Prefs {
     var muteMic by mutableStateOf(true)
     var diagnostic by mutableStateOf(false)
 
-    // ---- VoIP apps
-    var whatsappEnabled by mutableStateOf(false)
-    var telegramEnabled by mutableStateOf(false)
-    var voipGreeting by mutableStateOf(true)          // play the greeting (through the loudspeaker) in WhatsApp/Telegram calls
+    // ---- calls I answer or make myself, controls, recording, rejecting
+    var manualOnly by mutableStateOf(false)           // nothing automatic: only the call-controls notification
+    var callControls by mutableStateOf(true)          // show the call-controls notification during calls
+    var recordMode by mutableStateOf(RecordMode.APP_ANSWERED)
+    var recordBothSides by mutableStateOf(true)       // own voice + the other party, not only the other party
+    var rejectUnanswered by mutableStateOf(false)     // a call the rules say "don't answer" is rejected instead of left ringing
+
+    // ---- per-number rules
+    var rulesEnabled by mutableStateOf(true)
+    var rules by mutableStateOf<List<Rule>>(emptyList())
 
     // ---- schedules
     var scheduleGate by mutableStateOf(false)         // true = only answer while one of the enabled schedules is active
@@ -93,9 +139,14 @@ object Prefs {
         delaySeconds = sp.getInt("delay", 15)
         muteMic = sp.getBoolean("muteMic", true)
         diagnostic = sp.getBoolean("diag", false)
-        whatsappEnabled = sp.getBoolean("wa", false)
-        telegramEnabled = sp.getBoolean("tg", false)
-        voipGreeting = sp.getBoolean("voipGreeting", true)
+        manualOnly = sp.getBoolean("manualOnly", false)
+        callControls = sp.getBoolean("callControls", true)
+        recordMode = runCatching { RecordMode.valueOf(sp.getString("recordMode", "APP_ANSWERED") ?: "APP_ANSWERED") }
+            .getOrDefault(RecordMode.APP_ANSWERED)
+        recordBothSides = sp.getBoolean("recordBoth", true)
+        rejectUnanswered = sp.getBoolean("rejectUnanswered", false)
+        rulesEnabled = sp.getBoolean("rulesOn", true)
+        rules = rulesFromJson(sp.getString("rules", null))
         scheduleGate = sp.getBoolean("schedOn", false)
         val rawSchedules = sp.getString("schedules", null)
         schedules = if (rawSchedules != null) schedulesFromJson(rawSchedules) else migrateSchedule()
@@ -133,9 +184,14 @@ object Prefs {
             .putInt("delay", delaySeconds)
             .putBoolean("muteMic", muteMic)
             .putBoolean("diag", diagnostic)
-            .putBoolean("wa", whatsappEnabled)
-            .putBoolean("tg", telegramEnabled)
-            .putBoolean("voipGreeting", voipGreeting)
+            .putBoolean("manualOnly", manualOnly)
+            .putBoolean("callControls", callControls)
+            .putString("recordMode", recordMode.name)
+            .putBoolean("recordBoth", recordBothSides)
+            .putBoolean("rejectUnanswered", rejectUnanswered)
+            .putBoolean("rulesOn", rulesEnabled)
+            .putString("rules", rulesToJson(rules))
+            .remove("wa").remove("tg").remove("voipGreeting")
             .putBoolean("schedOn", scheduleGate)
             .putString("schedules", schedulesToJson(schedules))
             .putString("mode", answerMode.name)
@@ -209,6 +265,52 @@ object Prefs {
         }
     } catch (_: Throwable) { emptyList() }
 
+    // ------------------------------------------------------------------ rules
+
+    fun newRuleId(): String = "r" + System.currentTimeMillis()
+
+    private fun rulesToJson(l: List<Rule>): String {
+        val a = JSONArray()
+        l.forEach { r ->
+            val o = JSONObject()
+                .put("i", r.id).put("n", r.name).put("e", r.enabled)
+                .put("t", r.target.name).put("nums", JSONArray().also { arr ->
+                    r.numbers.forEach { arr.put(JSONObject().put("n", it.number).put("l", it.label)) }
+                })
+                .put("a", r.action.name)
+                .put("tm", r.timed).put("dy", r.days).put("f", r.fromMin).put("to", r.toMin)
+            if (r.greetingId != null) o.put("g", r.greetingId)
+            if (r.delaySec != null) o.put("d", r.delaySec)
+            a.put(o)
+        }
+        return a.toString()
+    }
+
+    private fun rulesFromJson(s: String?): List<Rule> = try {
+        val a = JSONArray(s ?: "[]")
+        (0 until a.length()).map { i ->
+            val o = a.getJSONObject(i)
+            val nums = o.optJSONArray("nums")
+            Rule(
+                id = o.optString("i", "r$i"),
+                name = o.optString("n", "Rule"),
+                enabled = o.optBoolean("e", true),
+                target = runCatching { RuleTarget.valueOf(o.optString("t", "NUMBERS")) }.getOrDefault(RuleTarget.NUMBERS),
+                numbers = if (nums == null) emptyList() else (0 until nums.length()).map { j ->
+                    val x = nums.getJSONObject(j)
+                    NumEntry(x.optString("n", ""), x.optString("l", ""))
+                },
+                action = runCatching { RuleAction.valueOf(o.optString("a", "DEFAULT")) }.getOrDefault(RuleAction.DEFAULT),
+                greetingId = if (o.has("g")) o.optString("g") else null,
+                delaySec = if (o.has("d")) o.optInt("d") else null,
+                timed = o.optBoolean("tm", false),
+                days = o.optInt("dy", Schedules.ALL_DAYS),
+                fromMin = o.optInt("f", 0),
+                toMin = o.optInt("to", 0),
+            )
+        }
+    } catch (_: Throwable) { emptyList() }
+
     // ------------------------------------------------------------------ greetings library
 
     fun greetingFile(ctx: Context, id: String): File {
@@ -231,6 +333,7 @@ object Prefs {
         val fallback = defaultGreetingId ?: NO_GREETING
         numberGreetings = numberGreetings.map { if (it.greetingId == id) it.copy(greetingId = fallback) else it }
         schedules = schedules.map { if (it.greetingId == id) it.copy(greetingId = null) else it }
+        rules = rules.map { if (it.greetingId == id) it.copy(greetingId = null) else it }
         save()
     }
 

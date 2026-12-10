@@ -34,6 +34,14 @@
             </intent-filter>
         </activity>
 
+        <!-- Greeting chooser opened from the call-controls notification (floats over the call screen). -->
+        <activity
+            android:name=".GreetingPickActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.App.Transparent" />
+
         <service
             android:name=".CallService"
             android:exported="false"
@@ -43,7 +51,7 @@
                 android:value="Monitors call state to auto-answer incoming calls" />
         </service>
 
-        <!-- Answers WhatsApp / Telegram calls through their notification (replaces WhatsAppAnswerService). -->
+        <!-- Last-resort helper: presses Answer in the phone app's incoming-call notification (some Samsung phones). -->
         <service
             android:name=".VoipAnswerService"
             android:exported="true"

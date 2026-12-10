@@ -30,7 +30,7 @@ class AnswerAccessibilityService : AccessibilityService() {
             instance?.kick()
         }
 
-        private val ALLOWED = VoipApps.allPackages + VoipApps.dialerPackages +
+        private val ALLOWED = CallWords.dialerPackages +
             setOf("com.android.systemui", "com.miui.systemui", "com.miui.notification")
     }
 
@@ -100,7 +100,7 @@ class AnswerAccessibilityService : AccessibilityService() {
         val id = n.viewIdResourceName.orEmpty()
         val answering = mode == Mode.ANSWER
         val byText = text.isNotEmpty() && text.length <= 40 && if (answering) {
-            VoipApps.answerRx.containsMatchIn(text) && !VoipApps.declineRx.containsMatchIn(text)
+            CallWords.answerRx.containsMatchIn(text) && !CallWords.declineRx.containsMatchIn(text)
         } else {
             hangupRx.containsMatchIn(text)
         }

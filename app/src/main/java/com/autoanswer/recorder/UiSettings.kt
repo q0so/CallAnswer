@@ -33,6 +33,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -58,15 +59,17 @@ fun SettingsTab(a: Actions, tick: Int, openGreetings: () -> Unit) {
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        Appear(0) { SchedulesCard() }
-        Appear(1) { WhoCard(a, tick) }
-        Appear(2) { TimingCard() }
-        Appear(3) { PlaybackCard() }
-        Appear(4) { VoipCard(a, tick) }
-        Appear(5) { SilenceCard() }
-        Appear(6) { GreetingsLinkCard(openGreetings) }
-        Appear(7) { StorageCard(a) }
-        Appear(8) { AdvancedCard() }
+        Appear(0) { CallsCard() }
+        Appear(1) { SchedulesCard() }
+        Appear(2) { WhoCard(a, tick) }
+        Appear(3) { RulesCard(a) }
+        Appear(4) { TimingCard() }
+        Appear(5) { PlaybackCard() }
+        Appear(6) { SilenceCard() }
+        Appear(7) { GreetingsLinkCard(openGreetings) }
+        Appear(8) { HelpersCard(a, tick) }
+        Appear(9) { StorageCard(a) }
+        Appear(10) { AdvancedCard() }
     }
 }
 
@@ -178,7 +181,12 @@ private fun WhoCard(a: Actions, tick: Int) {
         AnimatedVisibility(visible = mode == AnswerMode.ONLY_NUMBERS) {
             NumberListEditor("Answer only these", Prefs.onlyList, { Prefs.onlyList = it; Prefs.save() }, a)
         }
-        InfoText("Hidden numbers count as unsaved. Calls you answer yourself are never touched or recorded.")
+        SwitchRow(
+            "Reject the calls I do not answer",
+            "Off: those calls simply keep ringing. On: they are hung up while ringing (the caller hears a busy / declined tone).",
+            Prefs.rejectUnanswered
+        ) { Prefs.rejectUnanswered = it; Prefs.save() }
+        InfoText("Hidden numbers count as unsaved. Calls you answer yourself are left alone (see Calls & controls).")
     }
 }
 
@@ -249,28 +257,137 @@ private fun PlaybackCard() {
     }
 }
 
-// ---------------------------------------------------------------------- WhatsApp / Telegram
+// ---------------------------------------------------------------------- calls & controls
 
 @Composable
-private fun VoipCard(a: Actions, tick: Int) {
-    val listenerOk = remember(tick, ShizukuHelper.prepareVersion) { a.listenerEnabled() }
-    val a11yOk = remember(tick, ShizukuHelper.prepareVersion) { a.accessibilityEnabled() }
-    SectionCard("WhatsApp & Telegram calls", Icons.Rounded.Phone) {
-        SwitchRow("Auto-answer WhatsApp calls", null, Prefs.whatsappEnabled) {
-            Prefs.whatsappEnabled = it; Prefs.save()
-            if (it && ShizukuHelper.bound) a.fixDevice()
-        }
-        SwitchRow("Auto-answer Telegram calls", null, Prefs.telegramEnabled) {
-            Prefs.telegramEnabled = it; Prefs.save()
-            if (it && ShizukuHelper.bound) a.fixDevice()
+private fun CallsCard() {
+    SectionCard("Calls & controls", Icons.Rounded.Phone) {
+        SwitchRow(
+            "Manual mode",
+            "Nothing is answered, rejected, played, muted or hung up automatically. Only the call-controls notification " +
+                "appears during calls, so you decide when a greeting plays. Keep Auto-answer switched on for it to work.",
+            Prefs.manualOnly
+        ) { Prefs.manualOnly = it; Prefs.save() }
+        SwitchRow(
+            "Call controls notification",
+            "During any call (incoming, outgoing, ongoing) a notification lets you play or pause the greeting, restart it " +
+                "from the beginning or choose another greeting from your list.",
+            Prefs.callControls
+        ) { Prefs.callControls = it; Prefs.save() }
+
+        HorizontalDivider()
+        Text("Recording", style = MaterialTheme.typography.titleSmall)
+        RecordMode.entries.forEach { m ->
+            RadioRow(m.title, m.desc, Prefs.recordMode == m) { Prefs.recordMode = m; Prefs.save() }
         }
         SwitchRow(
-            "Play the greeting in these calls",
-            "Through the loudspeaker: WhatsApp and Telegram do not allow other apps to inject audio, so the caller hears " +
-                "it through your microphone. Uses the greeting rules, delay, repeats and hang-up above.",
-            Prefs.voipGreeting
-        ) { Prefs.voipGreeting = it; Prefs.save() }
-        CheckRow(listenerOk, "Notification access", "Grant") { a.openListenerSettings() }
+            "Record both sides",
+            "Your own voice and the other person's. Off: only the other person (plus the greeting). " +
+                "If a recording comes out silent or one-sided on your phone, turn this off.",
+            Prefs.recordBothSides
+        ) { Prefs.recordBothSides = it; Prefs.save() }
+        InfoText("Call recording laws differ between countries. Recordings are named call_date_time_in|out_number.")
+    }
+}
+
+// ---------------------------------------------------------------------- per-number rules
+
+@Composable
+private fun RulesCard(a: Actions) {
+    var editing by remember { mutableStateOf<Rule?>(null) }
+    var creating by remember { mutableStateOf(false) }
+    SectionCard("Rules per number", Icons.Rounded.Contacts) {
+        SwitchRow("Use rules", "Master switch for all the rules below.", Prefs.rulesEnabled) {
+            Prefs.rulesEnabled = it; Prefs.save()
+        }
+        if (Prefs.rules.isEmpty()) {
+            InfoText(
+                "No rules yet. For example: reject these numbers; a special greeting for family; start the greeting after " +
+                    "10 seconds for a friend; another greeting for work calls on weekdays."
+            )
+        }
+        Prefs.rules.forEachIndexed { i, r ->
+            RuleRow(r, onUp = if (i > 0) ({ moveRuleUp(r.id) }) else null) { editing = r }
+        }
+        FilledTonalButton(onClick = { creating = true }) {
+            Icon(Icons.Rounded.Add, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Add rule")
+        }
+        InfoText(
+            "The first enabled rule (top of the list) that matches an incoming call decides: answer / reject / leave ringing / " +
+                "manual, which greeting plays and after how long. Rules need the caller's number, so grant contacts & call log access."
+        )
+    }
+
+    if (creating) {
+        RuleEditorDialog(
+            a = a,
+            initial = null,
+            onDismiss = { creating = false },
+            onSave = { r -> Prefs.rules = Prefs.rules + r; Prefs.save(); creating = false },
+            onDelete = null,
+        )
+    }
+    editing?.let { cur ->
+        RuleEditorDialog(
+            a = a,
+            initial = cur,
+            onDismiss = { editing = null },
+            onSave = { r ->
+                Prefs.rules = Prefs.rules.map { if (it.id == r.id) r else it }
+                Prefs.save(); editing = null
+            },
+            onDelete = {
+                Prefs.rules = Prefs.rules.filter { it.id != cur.id }
+                Prefs.save(); editing = null
+            },
+        )
+    }
+}
+
+private fun moveRuleUp(id: String) {
+    val list = Prefs.rules.toMutableList()
+    val i = list.indexOfFirst { it.id == id }
+    if (i > 0) {
+        list.add(i - 1, list.removeAt(i))
+        Prefs.rules = list
+        Prefs.save()
+    }
+}
+
+@Composable
+private fun RuleRow(r: Rule, onUp: (() -> Unit)?, onEdit: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium).clickable { onEdit() }.padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+            Text(r.name, style = MaterialTheme.typography.bodyLarge)
+            InfoText(Rules.summary(r))
+        }
+        if (onUp != null) {
+            IconButton(onClick = onUp) { Icon(Icons.Rounded.ExpandLess, "Move up") }
+        }
+        Switch(
+            checked = r.enabled,
+            onCheckedChange = { on ->
+                Prefs.rules = Prefs.rules.map { if (it.id == r.id) it.copy(enabled = on) else it }
+                Prefs.save()
+            }
+        )
+    }
+}
+
+// ---------------------------------------------------------------------- answering helpers
+
+@Composable
+private fun HelpersCard(a: Actions, tick: Int) {
+    val listenerOk = remember(tick, ShizukuHelper.prepareVersion) { a.listenerEnabled() }
+    val a11yOk = remember(tick, ShizukuHelper.prepareVersion) { a.accessibilityEnabled() }
+    SectionCard("Answering helpers", Icons.Rounded.Phone) {
+        InfoText("Only needed on phones that ignore the normal answer command (some Samsung phones). The Log tab shows which step answered.")
+        CheckRow(listenerOk, "Notification access (presses Answer in the phone app's notification)", "Grant") { a.openListenerSettings() }
         CheckRow(a11yOk, "Accessibility fallback (taps the Answer button)", "Enable") { a.openAccessibilitySettings() }
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button(onClick = a.fixDevice, enabled = ShizukuHelper.bound && !ShizukuHelper.preparing) {
@@ -284,9 +401,8 @@ private fun VoipCard(a: Actions, tick: Int) {
             Text(ShizukuHelper.prepareResult, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
         }
         InfoText(
-            "The fix button uses Shizuku to switch off battery limits, allow background start / lock-screen display, " +
-                "grant notification access and turn on the accessibility fallback. " +
-                "VoIP calls cannot be recorded. Uses the same timing and who-to-answer rules."
+            "The fix button uses Shizuku to switch off battery limits, allow background start and lock-screen display, " +
+                "grant notification access and turn on the accessibility fallback."
         )
     }
 }
