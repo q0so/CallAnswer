@@ -82,7 +82,7 @@ class Actions(
 )
 
 enum class Dest(val title: String) {
-    HOME("Call Answerer"),
+    HOME("Home"),
     RECORDINGS("Recordings"),
     LOG("Log"),
     SETTINGS("Settings"),
