@@ -113,11 +113,11 @@ private fun SetupCard(a: Actions, tick: Int) {
     val contactsOk = remember(tick) { a.hasContactPerms() }
     val batteryOk = remember(tick) { a.batteryOk() }
     SectionCard("Setup", Icons.Rounded.Security) {
-        CheckRow(phoneOk, "Phone & notification permissions", "Grant") { a.requestPerms() }
-        CheckRow(contactsOk, "Contacts & call log (for who-to-answer rules)", "Grant") { a.requestContactPerms() }
+        CheckRow(phoneOk, "Phone & notification", "Grant") { a.requestPerms() }
+        CheckRow(contactsOk, "Contacts & call log", "Grant") { a.requestContactPerms() }
         CheckRow(
             ShizukuHelper.running,
-            if (ShizukuHelper.running) "Shizuku is running" else "Shizuku is not running (start it via Wireless debugging)",
+            if (ShizukuHelper.running) "Shizuku is running" else "Shizuku is not running",
             "Open Shizuku"
         ) { a.openShizuku() }
         CheckRow(ShizukuHelper.granted, "Shizuku access for this app", "Grant") { a.requestShizuku() }
@@ -147,8 +147,8 @@ private fun GreetingSummaryCard(openGreetings: () -> Unit) {
 private fun TestCard(a: Actions) {
     SectionCard("Injection test", Icons.Rounded.Science) {
         InfoText(
-            "Start any call, wait until it connects, then press Run test. The app plays a 1 kHz tone into the call line " +
-                "and checks whether it shows up in the call uplink. The other side may hear a short beep."
+            "Start any call, wait until it connects, then press Run test. " +
+                "The other side may hear a short beep."
         )
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button(
@@ -174,6 +174,6 @@ private fun CapabilityCard() {
             Spacer(Modifier.width(8.dp))
             Text("Re-check")
         }
-        InfoText("pstnCallAudioInterceptable=true is required for greeting injection. If it is false, the greeting cannot be sent to the caller on this device.")
+        InfoText("pstnCallAudioInterceptable=true is required for greeting injection. If it is false, the greeting cannot be sent.")
     }
 }
