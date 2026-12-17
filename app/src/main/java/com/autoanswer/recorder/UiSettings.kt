@@ -286,7 +286,7 @@ private fun CallsCard() {
                 "If a recording comes out silent or one-sided on your phone, turn this off.",
             Prefs.recordBothSides
         ) { Prefs.recordBothSides = it; Prefs.save() }
-        InfoText("Call recording laws differ between countries. Recordings are named call_date_time_in|out_number.")
+        InfoText("Recordings are named call_date_time_in|out_number.")
     }
 }
 
