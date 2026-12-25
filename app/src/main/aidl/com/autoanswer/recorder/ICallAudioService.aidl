@@ -33,6 +33,10 @@ interface ICallAudioService {
     String playGreeting(in ParcelFileDescriptor greetingPcm, int startDelayMs, int repeatCount, int repeatGapMs) = 10;
     void pauseGreeting() = 11;
     void resumeGreeting() = 12;
+    // Stops the greeting / ring tone for good (nothing queued stays) without touching the recording.
+    void stopGreeting() = 13;
+    // The phone's owner takes over the call: stops the tone and gives the microphone and audio mode back.
+    void releaseToOwner() = 14;
 
     // Greeting state: 0 = no greeting / idle, 1 = waiting or playing, 2 = finished, 3 = paused, -1 = could not be played (injection unsupported or blocked).
     int playState() = 7;

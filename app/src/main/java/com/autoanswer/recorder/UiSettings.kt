@@ -21,6 +21,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Schedule
@@ -54,7 +55,7 @@ import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
 
 @Composable
-fun SettingsTab(a: Actions, tick: Int, openGreetings: () -> Unit) {
+fun SettingsTab(a: Actions, tick: Int, openGreetings: () -> Unit, openRing: () -> Unit) {
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -63,13 +64,14 @@ fun SettingsTab(a: Actions, tick: Int, openGreetings: () -> Unit) {
         Appear(1) { SchedulesCard() }
         Appear(2) { WhoCard(a, tick) }
         Appear(3) { RulesCard(a) }
-        Appear(4) { TimingCard() }
-        Appear(5) { PlaybackCard() }
-        Appear(6) { SilenceCard() }
-        Appear(7) { GreetingsLinkCard(openGreetings) }
-        Appear(8) { HelpersCard(a, tick) }
-        Appear(9) { StorageCard(a) }
-        Appear(10) { AdvancedCard() }
+        Appear(4) { RingLinkCard(openRing) }
+        Appear(5) { TimingCard() }
+        Appear(6) { PlaybackCard() }
+        Appear(7) { SilenceCard() }
+        Appear(8) { GreetingsLinkCard(openGreetings) }
+        Appear(9) { HelpersCard(a, tick) }
+        Appear(10) { StorageCard(a) }
+        Appear(11) { AdvancedCard() }
     }
 }
 
@@ -286,7 +288,7 @@ private fun CallsCard() {
                 "If a recording comes out silent or one-sided on your phone, turn this off.",
             Prefs.recordBothSides
         ) { Prefs.recordBothSides = it; Prefs.save() }
-        InfoText("Call recording laws differ between countries. Recordings are named call_date_time_in|out_number.")
+        InfoText("Recordings are named call_date_time_in|out_number.")
     }
 }
 
@@ -418,6 +420,22 @@ private fun SilenceCard() {
                 "and returns to normal after the call. If recordings come out too quiet on your phone, turn this off.",
             Prefs.silenceCaller
         ) { Prefs.silenceCaller = it; Prefs.save() }
+    }
+}
+
+// ---------------------------------------------------------------------- ring screen link
+
+@Composable
+private fun RingLinkCard(openRing: () -> Unit) {
+    SectionCard("Ring screen", Icons.Rounded.Notifications) {
+        SwitchRow(
+            "Look like an incoming call",
+            if (Prefs.ringEnabled) "On: the app answers, you see Answer / Reject and the caller hears a ring tone."
+            else "Off: the app answers and plays the greeting straight away.",
+            Prefs.ringEnabled
+        ) { Prefs.ringEnabled = it; Prefs.save() }
+        FilledTonalButton(onClick = openRing) { Text("Customise the ring screen") }
+        InfoText("Tones, ringing time, what Reject does, and the look: colours, font, background, button shapes and animations.")
     }
 }
 

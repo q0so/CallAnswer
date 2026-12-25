@@ -53,6 +53,15 @@ class MainActivity : ComponentActivity() {
     private val pickAudio =
         registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { importGreeting(it) } }
 
+    private val pickTone =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { importTone(it) } }
+
+    private val pickBgLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { importBackground(it) } }
+
+    private val pickFontLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let { importFont(it) } }
+
     private val pickContactLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
             if (res.resultCode == RESULT_OK) res.data?.data?.let { readContact(it) }
@@ -88,6 +97,63 @@ class MainActivity : ComponentActivity() {
                 runOnUiThread { Toast.makeText(this, "Import failed: ${t.message}", Toast.LENGTH_LONG).show() }
             } finally {
                 runOnUiThread { importing = false }
+            }
+        }
+    }
+
+    private fun importTone(uri: Uri) {
+        importing = true
+        thread {
+            try {
+                val id = "t" + System.currentTimeMillis()
+                val r = GreetingImporter.import(this, uri, Prefs.toneFile(this, id))
+                runOnUiThread {
+                    Prefs.addTone(GreetingItem(id, r.name, r.seconds))
+                    SessionLog.add("Ring tone imported: ${r.name} (${r.seconds}s)")
+                }
+            } catch (t: Throwable) {
+                runOnUiThread { Toast.makeText(this, "Import failed: ${t.message}", Toast.LENGTH_LONG).show() }
+            } finally {
+                runOnUiThread { importing = false }
+            }
+        }
+    }
+
+    private fun displayName(uri: Uri): String {
+        return try {
+            contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            } ?: (uri.lastPathSegment ?: "font")
+        } catch (_: Throwable) {
+            "font"
+        }
+    }
+
+    private fun importBackground(uri: Uri) {
+        thread {
+            val path = RingAssets.importBackground(this, uri)
+            runOnUiThread {
+                if (path == null) {
+                    Toast.makeText(this, "That file is not a readable image", Toast.LENGTH_LONG).show()
+                } else {
+                    Prefs.ringUi = Prefs.ringUi.copy(bgImage = path, bgMode = BgMode.IMAGE)
+                    Prefs.save()
+                }
+            }
+        }
+    }
+
+    private fun importFont(uri: Uri) {
+        val name = displayName(uri)
+        thread {
+            val path = RingAssets.importFont(this, uri)
+            runOnUiThread {
+                if (path == null) {
+                    Toast.makeText(this, "That file is not a usable font (use a .ttf or .otf file)", Toast.LENGTH_LONG).show()
+                } else {
+                    Prefs.ringUi = Prefs.ringUi.copy(fontPath = path, fontName = name)
+                    Prefs.save()
+                }
             }
         }
     }
@@ -180,6 +246,25 @@ class MainActivity : ComponentActivity() {
             },
             pickFolder = { pickTree.launch(null) },
             fixDevice = { ShizukuHelper.prepareDevice() },
+            addTone = { pickTone.launch(arrayOf("audio/*")) },
+            pickBackground = { pickBgLauncher.launch(arrayOf("image/*")) },
+            pickFont = { pickFontLauncher.launch(arrayOf("*/*")) },
+            fullScreenOk = {
+                if (android.os.Build.VERSION.SDK_INT >= 34) {
+                    getSystemService(android.app.NotificationManager::class.java).canUseFullScreenIntent()
+                } else true
+            },
+            openFullScreenSettings = {
+                try {
+                    if (android.os.Build.VERSION.SDK_INT >= 34) {
+                        startActivity(Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:$packageName")))
+                    } else {
+                        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                    }
+                } catch (_: Throwable) {
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                }
+            },
         )
         setContent {
             AppTheme { MainScreen(actions, tick, importing) }

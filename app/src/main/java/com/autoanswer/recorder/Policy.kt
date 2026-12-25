@@ -187,6 +187,7 @@ object Rules {
             )
         }
         if (r.delaySec != null) parts.add("after ${r.delaySec}s")
+        if (r.ringScreen != null) parts.add(if (r.ringScreen) "ring screen" else "no ring screen")
         if (r.timed) parts.add("${Schedules.daysLabel(r.days)} ${Schedules.fmt(r.fromMin)}-${Schedules.fmt(r.toMin)}")
         return parts.joinToString(" · ")
     }

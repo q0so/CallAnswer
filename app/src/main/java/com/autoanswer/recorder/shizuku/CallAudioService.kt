@@ -126,7 +126,7 @@ class CallAudioService : ICallAudioService.Stub() {
 
             if (recordingPcm != null) startRecorders(am, ctx, bothSides, diagnostic) { note(it) }
 
-            if (greeting.isNotEmpty()) beginPlayback(startDelayMs, repeatCount.coerceIn(1, 10), repeatGapMs) { note(it) }
+            if (greeting.isNotEmpty()) beginPlayback(startDelayMs, repeatCount.coerceIn(1, 100000), repeatGapMs) { note(it) }
         } catch (t: Throwable) {
             note("startSession error: ${t.root()}")
         }
@@ -252,7 +252,7 @@ class CallAudioService : ICallAudioService.Stub() {
             playGen++                                  // stop the previous play thread first
             greeting = greetingPcm?.let { readPcm(it) } ?: ShortArray(0)
             note("play greeting ${greeting.size / RATE.toFloat()}s from the start")
-            beginPlayback(startDelayMs, repeatCount.coerceIn(1, 10), repeatGapMs) { note(it) }
+            beginPlayback(startDelayMs, repeatCount.coerceIn(1, 100000), repeatGapMs) { note(it) }
         } catch (t: Throwable) {
             note("playGreeting error: ${t.root()}")
         }
@@ -264,6 +264,27 @@ class CallAudioService : ICallAudioService.Stub() {
         paused = true
         playStateValue = 3
         runCatching { track?.pause() }
+    }
+
+    override fun stopGreeting() {
+        playGen++
+        paused = false
+        playStateValue = 0
+        runCatching { track?.pause(); track?.flush(); track?.play() }
+    }
+
+    @Synchronized
+    override fun releaseToOwner() {
+        playGen++
+        paused = false
+        playStateValue = 0
+        sessMuteMic = false
+        runCatching { track?.pause(); track?.flush() }
+        if (micChanged) {
+            runCatching { audioMgr?.isMicrophoneMute = micWasMuted }
+            micChanged = false
+        }
+        restoreMode(audioMgr)
     }
 
     override fun resumeGreeting() {
@@ -392,6 +413,7 @@ class CallAudioService : ICallAudioService.Stub() {
         step("Xiaomi: start from background", "cmd appops set $pkg 10021 allow")
         step("Xiaomi: show on lock screen", "cmd appops set $pkg 10020 allow")
         step("Xiaomi: autostart", "cmd appops set $pkg 10008 allow")
+        step("full-screen call notification", "cmd appops set $pkg USE_FULL_SCREEN_INTENT allow")
         step("notification access", "cmd notification allow_listener $listener")
 
         val cur = sh("settings get secure enabled_accessibility_services").trim()

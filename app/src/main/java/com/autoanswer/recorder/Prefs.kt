@@ -68,6 +68,7 @@ data class Rule(
     val days: Int,
     val fromMin: Int,
     val toMin: Int,
+    val ringScreen: Boolean? = null,  // null = general setting, true = always show the ring screen, false = never
 )
 
 object Prefs {
@@ -87,6 +88,21 @@ object Prefs {
     var recordMode by mutableStateOf(RecordMode.APP_ANSWERED)
     var recordBothSides by mutableStateOf(true)       // own voice + the other party, not only the other party
     var rejectUnanswered by mutableStateOf(false)     // a call the rules say "don't answer" is rejected instead of left ringing
+
+    // ---- ring screen: the app answers, but looks like an incoming call to the phone's owner
+    var ringEnabled by mutableStateOf(false)
+    var tones by mutableStateOf<List<GreetingItem>>(emptyList())     // tone library (separate from the greetings)
+    var callerToneId by mutableStateOf<String?>(null)               // what the caller hears while "ringing"
+    var ownerTone by mutableStateOf(OwnerTone.PHONE)                // what the owner hears
+    var ownerToneId by mutableStateOf<String?>(null)
+    var ringVibrate by mutableStateOf(true)
+    var ringVolume by mutableIntStateOf(100)                        // 20..100 %
+    var ringMaxRepeats by mutableIntStateOf(0)                      // 0 = no limit
+    var ringMaxSeconds by mutableIntStateOf(45)                     // 0 = no limit
+    var ringGapSec by mutableIntStateOf(1)                          // pause between two plays of the tone
+    var ringTimeoutAction by mutableStateOf(RingEnd.AUTO_REPLY)     // nobody decided in time
+    var rejectAction by mutableStateOf(RingEnd.HANG_UP)             // the owner pressed Reject
+    var ringUi by mutableStateOf(RingUi())
 
     // ---- per-number rules
     var rulesEnabled by mutableStateOf(true)
@@ -145,6 +161,21 @@ object Prefs {
             .getOrDefault(RecordMode.APP_ANSWERED)
         recordBothSides = sp.getBoolean("recordBoth", true)
         rejectUnanswered = sp.getBoolean("rejectUnanswered", false)
+        ringEnabled = sp.getBoolean("ringOn", false)
+        tones = greetingsFromJson(sp.getString("tones", null))
+        callerToneId = sp.getString("callerTone", null)
+        ownerTone = runCatching { OwnerTone.valueOf(sp.getString("ownerTone", "PHONE") ?: "PHONE") }.getOrDefault(OwnerTone.PHONE)
+        ownerToneId = sp.getString("ownerToneId", null)
+        ringVibrate = sp.getBoolean("ringVibrate", true)
+        ringVolume = sp.getInt("ringVol", 100).coerceIn(20, 100)
+        ringMaxRepeats = sp.getInt("ringReps", 0).coerceIn(0, 50)
+        ringMaxSeconds = sp.getInt("ringSecs", 45).coerceIn(0, 600)
+        ringGapSec = sp.getInt("ringGap", 1).coerceIn(0, 10)
+        ringTimeoutAction = runCatching { RingEnd.valueOf(sp.getString("ringTimeout", "AUTO_REPLY") ?: "AUTO_REPLY") }
+            .getOrDefault(RingEnd.AUTO_REPLY)
+        rejectAction = runCatching { RingEnd.valueOf(sp.getString("rejectAction", "HANG_UP") ?: "HANG_UP") }
+            .getOrDefault(RingEnd.HANG_UP)
+        ringUi = ringUiFromJson(sp.getString("ringUi", null))
         rulesEnabled = sp.getBoolean("rulesOn", true)
         rules = rulesFromJson(sp.getString("rules", null))
         scheduleGate = sp.getBoolean("schedOn", false)
@@ -189,6 +220,19 @@ object Prefs {
             .putString("recordMode", recordMode.name)
             .putBoolean("recordBoth", recordBothSides)
             .putBoolean("rejectUnanswered", rejectUnanswered)
+            .putBoolean("ringOn", ringEnabled)
+            .putString("tones", greetingsToJson(tones))
+            .putString("callerTone", callerToneId)
+            .putString("ownerTone", ownerTone.name)
+            .putString("ownerToneId", ownerToneId)
+            .putBoolean("ringVibrate", ringVibrate)
+            .putInt("ringVol", ringVolume)
+            .putInt("ringReps", ringMaxRepeats)
+            .putInt("ringSecs", ringMaxSeconds)
+            .putInt("ringGap", ringGapSec)
+            .putString("ringTimeout", ringTimeoutAction.name)
+            .putString("rejectAction", rejectAction.name)
+            .putString("ringUi", ringUiToJson(ringUi))
             .putBoolean("rulesOn", rulesEnabled)
             .putString("rules", rulesToJson(rules))
             .remove("wa").remove("tg").remove("voipGreeting")
@@ -281,6 +325,7 @@ object Prefs {
                 .put("tm", r.timed).put("dy", r.days).put("f", r.fromMin).put("to", r.toMin)
             if (r.greetingId != null) o.put("g", r.greetingId)
             if (r.delaySec != null) o.put("d", r.delaySec)
+            if (r.ringScreen != null) o.put("rs", r.ringScreen)
             a.put(o)
         }
         return a.toString()
@@ -307,6 +352,7 @@ object Prefs {
                 days = o.optInt("dy", Schedules.ALL_DAYS),
                 fromMin = o.optInt("f", 0),
                 toMin = o.optInt("to", 0),
+                ringScreen = if (o.has("rs")) o.optBoolean("rs") else null,
             )
         }
     } catch (_: Throwable) { emptyList() }
@@ -316,6 +362,25 @@ object Prefs {
     fun greetingFile(ctx: Context, id: String): File {
         val dir = File(ctx.filesDir, "greetings").apply { mkdirs() }
         return File(dir, "$id.pcm")
+    }
+
+    fun toneFile(ctx: Context, id: String): File {
+        val dir = File(ctx.filesDir, "tones").apply { mkdirs() }
+        return File(dir, "$id.pcm")
+    }
+
+    fun addTone(item: GreetingItem) {
+        tones = tones + item
+        if (callerToneId == null) callerToneId = item.id
+        save()
+    }
+
+    fun deleteTone(ctx: Context, id: String) {
+        runCatching { toneFile(ctx, id).delete() }
+        tones = tones.filter { it.id != id }
+        if (callerToneId == id) callerToneId = tones.firstOrNull()?.id
+        if (ownerToneId == id) ownerToneId = null
+        save()
     }
 
     fun addGreeting(item: GreetingItem) {

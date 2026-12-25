@@ -79,14 +79,20 @@ class Actions(
     val pickContact: ((NumEntry) -> Unit) -> Unit,
     val pickFolder: () -> Unit,
     val fixDevice: () -> Unit,
+    val addTone: () -> Unit,
+    val pickBackground: () -> Unit,
+    val pickFont: () -> Unit,
+    val fullScreenOk: () -> Boolean,
+    val openFullScreenSettings: () -> Unit,
 )
 
 enum class Dest(val title: String) {
-    HOME("Call Answerer"),
+    HOME("Home"),
     RECORDINGS("Recordings"),
     LOG("Log"),
     SETTINGS("Settings"),
     GREETINGS("Greetings"),
+    RINGSCREEN("Ring screen"),
 }
 
 @Composable
@@ -100,11 +106,17 @@ fun AppTheme(content: @Composable () -> Unit) {
 @Composable
 fun MainScreen(a: Actions, tick: Int, importing: Boolean) {
     var dest by rememberSaveable { mutableStateOf(Dest.HOME) }
-    var back by rememberSaveable { mutableStateOf(Dest.HOME) }       // where the Greetings page returns to
+    var back by rememberSaveable { mutableStateOf(Dest.HOME) }       // where a sub page returns to
     val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
-    val openGreetings = { back = if (dest == Dest.GREETINGS) back else dest; dest = Dest.GREETINGS }
-    BackHandler(enabled = dest == Dest.GREETINGS) { dest = back }
+    val isSub = dest == Dest.GREETINGS || dest == Dest.RINGSCREEN
+    val openSub: (Dest) -> Unit = { target ->
+        if (dest != Dest.GREETINGS && dest != Dest.RINGSCREEN) back = dest
+        dest = target
+    }
+    val openGreetings: () -> Unit = { openSub(Dest.GREETINGS) }
+    val openRing: () -> Unit = { openSub(Dest.RINGSCREEN) }
+    BackHandler(enabled = isSub) { dest = back }
 
     Scaffold(
         modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
@@ -112,7 +124,7 @@ fun MainScreen(a: Actions, tick: Int, importing: Boolean) {
             LargeTopAppBar(
                 title = { Text(dest.title) },
                 navigationIcon = {
-                    if (dest == Dest.GREETINGS) {
+                    if (isSub) {
                         IconButton(onClick = { dest = back }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
                     }
                 },
@@ -121,7 +133,7 @@ fun MainScreen(a: Actions, tick: Int, importing: Boolean) {
         },
         bottomBar = {
             AnimatedVisibility(
-                visible = dest != Dest.GREETINGS,
+                visible = !isSub,
                 enter = slideInVertically(tween(300)) { it } + fadeIn(tween(300)),
                 exit = slideOutVertically(tween(250)) { it } + fadeOut(tween(200)),
             ) {
@@ -148,8 +160,9 @@ fun MainScreen(a: Actions, tick: Int, importing: Boolean) {
                 Dest.HOME -> HomeTab(a, tick, openGreetings)
                 Dest.RECORDINGS -> RecordingsTab(a)
                 Dest.LOG -> LogTab()
-                Dest.SETTINGS -> SettingsTab(a, tick, openGreetings)
+                Dest.SETTINGS -> SettingsTab(a, tick, openGreetings, openRing)
                 Dest.GREETINGS -> GreetingsPage(a, importing)
+                Dest.RINGSCREEN -> RingPage(a, tick)
             }
         }
     }

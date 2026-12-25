@@ -15,6 +15,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.telecom.TelecomManager
 import android.telephony.TelephonyCallback
 import android.telephony.TelephonyManager
@@ -44,6 +45,8 @@ class CallService : Service() {
     companion object {
         private const val CHANNEL = "autoanswer"
         private const val CHANNEL_CTL = "callcontrols"
+        private const val CHANNEL_RING = "ringscreen"
+        private const val RING_ID = 3
         private const val NOTIF_ID = 1
         private const val CTL_ID = 2
         private const val PCM_RATE = 16000
@@ -51,6 +54,8 @@ class CallService : Service() {
         const val ACTION_PLAY_PAUSE = "com.autoanswer.recorder.PLAY_PAUSE"
         const val ACTION_RESTART = "com.autoanswer.recorder.RESTART"
         const val ACTION_PLAY_GREETING = "com.autoanswer.recorder.PLAY_GREETING"
+        const val ACTION_RING_ANSWER = "com.autoanswer.recorder.RING_ANSWER"
+        const val ACTION_RING_DECLINE = "com.autoanswer.recorder.RING_DECLINE"
         const val EXTRA_GREETING_ID = "greeting_id"
 
         fun start(ctx: Context) {
@@ -88,6 +93,9 @@ class CallService : Service() {
     private var sessionPcm: File? = null
     private var watcher: Thread? = null
     private var ctlThread: Thread? = null
+    private var ringThread: Thread? = null
+    @Volatile private var ringPhase = false
+    @Volatile private var ringStartMs = 0L
 
     @Volatile private var usedAcoustic = false
     @Volatile private var incomingNumber: String? = null
@@ -152,6 +160,8 @@ class CallService : Service() {
             ACTION_PLAY_PAUSE -> ctlPlayPause()
             ACTION_RESTART -> ctlStart(null)
             ACTION_PLAY_GREETING -> ctlStart(intent?.getStringExtra(EXTRA_GREETING_ID))
+            ACTION_RING_ANSWER -> ownerAnswer()
+            ACTION_RING_DECLINE -> ownerDecline()
         }
         return START_STICKY
     }
@@ -161,6 +171,7 @@ class CallService : Service() {
         runCatching { unregisterReceiver(phoneReceiver) }
         cancelPending()
         stopControls()
+        endRingPhase()
         if (sessionActive) endSession()
         AcousticPlayer.stop()
         CallVolume.restore(this)
@@ -184,13 +195,16 @@ class CallService : Service() {
                 cancelPending()
                 callActive = true
                 if (lastState == TelephonyManager.CALL_STATE_IDLE) callIncoming = false   // outgoing call
-                if (!sessionActive) beginSession(answeredByUs)
-                startControls()
+                val ring = answeredByUs && !sessionActive && shouldRing(currentRule)
+                if (ring) beginRing()
+                if (!sessionActive) beginSession(answeredByUs, ring)
+                if (!ring) startControls()
             }
             TelephonyManager.CALL_STATE_IDLE -> {
                 cancelPending()
                 callActive = false
                 stopControls()
+                endRingPhase()
                 if (sessionActive) endSession()
                 AcousticPlayer.stop()
                 answeredByUs = false
@@ -334,15 +348,17 @@ class CallService : Service() {
      * Otherwise (outgoing / answered by the user) only the recording (if enabled for all calls) starts; the greeting
      * is played later from the notification.
      */
-    private fun beginSession(auto: Boolean) {
+    private fun beginSession(auto: Boolean, ring: Boolean = false) {
         val record = if (auto) Prefs.recordMode != RecordMode.OFF else Prefs.recordMode == RecordMode.ALL
         if (!auto && !record) return          // controls only: the Shizuku session starts when Play is pressed
         sessionActive = true
         if (auto && Prefs.silenceCaller) CallVolume.duck(this)
         val kind = if (callIncoming) "Incoming" else "Outgoing"
         SessionLog.add(
-            if (auto) "Call answered by app -> starting greeting" + (if (record) " + recording" else "")
-            else "$kind call -> recording"
+            if (auto) {
+                "Call answered by app -> " + (if (ring) "ring screen + ring tone" else "starting greeting") +
+                    (if (record) " + recording" else "")
+            } else "$kind call -> recording"
         )
         val c = caller
         val rule = currentRule
@@ -352,10 +368,16 @@ class CallService : Service() {
                 SessionLog.add("Shizuku service unavailable: no greeting, no recording for this call")
                 return@execute
             }
-            val (g, why) = if (auto) GreetingResolver.resolve(this, c, rule) else Pair<File?, String>(null, "")
-            if (auto) SessionLog.add("Greeting: $why")
-            lastGreetingFile = g
-            lastGreetingLabel = why
+            // The owner may already have decided while the Shizuku service was starting: then no ring tone any more.
+            val tone = if (ring && ringPhase) toneFile(Prefs.callerToneId) else null
+            val (g, why) = when {
+                ring -> Pair<File?, String>(tone, if (tone != null) "ring tone" else "no ring tone (silent ringing)")
+                auto -> GreetingResolver.resolve(this, c, rule)
+                else -> Pair<File?, String>(null, "")
+            }
+            if (auto) SessionLog.add(if (ring) "Ring: $why" else "Greeting: $why")
+            lastGreetingFile = if (ring) null else g
+            lastGreetingLabel = if (ring) "" else why
 
             var pcm: File? = null
             if (record) {
@@ -366,8 +388,9 @@ class CallService : Service() {
             }
             var gp: ParcelFileDescriptor? = null
             var rp: ParcelFileDescriptor? = null
-            val delayMs = (rule?.delaySec ?: Prefs.greetingDelaySec) * 1000
-            val gapMs = Prefs.repeatGapSec * 1000
+            val delayMs = if (ring) 0 else (rule?.delaySec ?: Prefs.greetingDelaySec) * 1000
+            val gapMs = (if (ring) Prefs.ringGapSec else Prefs.repeatGapSec) * 1000
+            val repeats = if (ring) (if (Prefs.ringMaxRepeats > 0) Prefs.ringMaxRepeats else 100000) else Prefs.repeatCount
             try {
                 if (g != null) gp = ParcelFileDescriptor.open(g, ParcelFileDescriptor.MODE_READ_ONLY)
                 if (pcm != null) {
@@ -379,7 +402,7 @@ class CallService : Service() {
                 SessionLog.add(
                     svc.startSession(
                         gp, rp, auto && Prefs.muteMic, Prefs.diagnostic, Prefs.audioMode, Prefs.outputType,
-                        delayMs, Prefs.repeatCount, gapMs, Prefs.recordBothSides
+                        delayMs, repeats, gapMs, Prefs.recordBothSides
                     )
                 )
             } catch (t: Throwable) {
@@ -395,14 +418,169 @@ class CallService : Service() {
                 val st = try { svc.playState() } catch (_: Throwable) { 0 }
                 if (g != null && st == -1 && Prefs.speakerFallback) {
                     SessionLog.add("Call-line injection is not available -> playing through the loudspeaker (the caller hears it through the microphone)")
+                    if (ring) OwnerRinger.stop()               // the loudspeaker already plays the tone for both of you
                     usedAcoustic = true
-                    AcousticPlayer.start(this, g, delayMs.toLong(), Prefs.repeatCount, gapMs.toLong(), "Call")
+                    AcousticPlayer.start(this, g, delayMs.toLong(), repeats, gapMs.toLong(), if (ring) "Ring" else "Call")
                 } else if (g != null && st == -1) {
-                    SessionLog.add("Call-line injection is not available and the speaker fallback is off: the greeting is not played")
+                    SessionLog.add("Call-line injection is not available and the speaker fallback is off: nothing is played")
                 }
-                startHangUpWatcher(g != null)
+                if (!ring) startHangUpWatcher(g != null)
             }
         }
+    }
+
+    // ------------------------------------------------------------ ring screen: the app answered, the owner decides
+
+    private fun shouldRing(rule: Rule?): Boolean = !Prefs.manualOnly && (rule?.ringScreen ?: Prefs.ringEnabled)
+
+    private fun toneFile(id: String?): File? {
+        val use = id ?: Prefs.tones.firstOrNull()?.id ?: return null
+        val f = Prefs.toneFile(this, use)
+        return if (f.exists() && f.length() > 0) f else null
+    }
+
+    private fun displayName(c: CallerInfo): String = c.name ?: c.number ?: "Unknown number"
+
+    /** Shows the incoming-call look, rings for the owner and watches the time / repeat limits. */
+    private fun beginRing() {
+        ringPhase = true
+        ringStartMs = SystemClock.elapsedRealtime()
+        val c = caller
+        SessionLog.add("Ring screen: the call is shown to you as an incoming call")
+        RingCall.show(displayName(c), c.number ?: "")
+        postRingNotification(c)
+        OwnerRinger.start(this)
+        ringThread?.interrupt()
+        ringThread = Thread({
+            try {
+                while (ringPhase && callActive) {
+                    val secs = (SystemClock.elapsedRealtime() - ringStartMs) / 1000
+                    val timeUp = Prefs.ringMaxSeconds > 0 && secs >= Prefs.ringMaxSeconds
+                    val repsDone = Prefs.ringMaxRepeats > 0 && engineState() == 2
+                    if (timeUp || repsDone) {
+                        main.post { ringTimeout() }
+                        return@Thread
+                    }
+                    Thread.sleep(300)
+                }
+            } catch (_: InterruptedException) {
+            }
+        }, "ring-watch").also { it.start() }
+    }
+
+    /** Idempotent: stops everything that belongs to the ringing phase. */
+    private fun endRingPhase() {
+        ringPhase = false
+        ringThread?.interrupt()
+        ringThread = null
+        OwnerRinger.stop()
+        RingCall.hide()
+        runCatching { getSystemService(NotificationManager::class.java).cancel(RING_ID) }
+    }
+
+    private fun ownerAnswer() {
+        if (!ringPhase) return
+        endRingPhase()
+        usedAcoustic = false
+        SessionLog.add("You answered: the caller now talks to you")
+        worker.execute {
+            val svc = ShizukuHelper.service
+            runCatching { svc?.stopGreeting() }
+            runCatching { svc?.releaseToOwner() }          // microphone back, tone gone
+        }
+        CallVolume.restore(this)
+        startControls()
+    }
+
+    private fun ownerDecline() {
+        if (!ringPhase) return
+        endRingPhase()
+        SessionLog.add("You rejected the call -> ${Prefs.rejectAction.title}")
+        performEnd(Prefs.rejectAction)
+    }
+
+    private fun ringTimeout() {
+        if (!ringPhase) return
+        endRingPhase()
+        SessionLog.add("Ringing time is over -> ${Prefs.ringTimeoutAction.title}")
+        performEnd(Prefs.ringTimeoutAction)
+    }
+
+    private fun performEnd(action: RingEnd) {
+        when (action) {
+            RingEnd.HANG_UP -> hangUp()
+            RingEnd.AUTO_REPLY -> startAutoReply()
+        }
+    }
+
+    /** Plays the normal greeting (rule / schedule / contact rules apply), exactly like an ordinary auto-answer. */
+    private fun startAutoReply() {
+        val c = caller
+        val rule = currentRule
+        worker.execute {
+            val (g, why) = GreetingResolver.resolve(this, c, rule)
+            lastGreetingFile = g
+            lastGreetingLabel = why
+            SessionLog.add("Auto-reply greeting: $why")
+            val svc = ShizukuHelper.awaitService(3000)
+            if (svc == null || g == null) {
+                SessionLog.add(
+                    if (svc == null) "Shizuku service unavailable: the auto-reply cannot be played"
+                    else "No greeting configured for this caller: the call stays open"
+                )
+                main.post { startControls() }
+                return@execute
+            }
+            ensureSession(svc, Prefs.muteMic)
+            AcousticPlayer.stop()
+            usedAcoustic = false
+            val delayMs = (rule?.delaySec ?: Prefs.greetingDelaySec) * 1000
+            val gapMs = Prefs.repeatGapSec * 1000
+            var pfd: ParcelFileDescriptor? = null
+            try {
+                pfd = ParcelFileDescriptor.open(g, ParcelFileDescriptor.MODE_READ_ONLY)
+                SessionLog.add(svc.playGreeting(pfd, delayMs, Prefs.repeatCount, gapMs))
+            } catch (t: Throwable) {
+                SessionLog.add("playGreeting error: ${t.message}")
+            } finally {
+                runCatching { pfd?.close() }
+            }
+            val st = try { svc.playState() } catch (_: Throwable) { 0 }
+            if (st == -1 && Prefs.speakerFallback) {
+                SessionLog.add("Call-line injection is not available -> playing through the loudspeaker")
+                usedAcoustic = true
+                AcousticPlayer.start(this, g, delayMs.toLong(), Prefs.repeatCount, gapMs.toLong(), "Call")
+            }
+            startHangUpWatcher(true)
+            main.post { startControls() }
+        }
+    }
+
+    private fun postRingNotification(c: CallerInfo) {
+        val name = displayName(c)
+        val person = androidx.core.app.Person.Builder().setName(name).setImportant(true).build()
+        val full = PendingIntent.getActivity(
+            this, 23,
+            Intent(this, IncomingCallActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val n = NotificationCompat.Builder(this, CHANNEL_RING)
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle(name)
+            .setContentText(c.number ?: "Incoming call")
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(full)
+            .setFullScreenIntent(full, true)
+            .setStyle(
+                NotificationCompat.CallStyle.forIncomingCall(
+                    person, actionIntent(22, ACTION_RING_DECLINE), actionIntent(21, ACTION_RING_ANSWER)
+                )
+            )
+            .build()
+        runCatching { getSystemService(NotificationManager::class.java).notify(RING_ID, n) }
     }
 
     private fun endSession() {
@@ -484,6 +662,7 @@ class CallService : Service() {
     // ------------------------------------------------------------ call controls (notification)
 
     private fun startControls() {
+        if (ringPhase) return                         // the ring screen is showing: no second notification
         if (!(Prefs.callControls || answeredByUs)) return
         postControls(0)                    // the poll thread below fills in the real state a moment later
         ctlThread?.interrupt()
@@ -617,12 +796,12 @@ class CallService : Service() {
     }
 
     /** Controls-only calls have no Shizuku session yet: start one (no recording, microphone untouched). */
-    private fun ensureSession(svc: ICallAudioService) {
+    private fun ensureSession(svc: ICallAudioService, muteMic: Boolean = false) {
         if (sessionActive) return
         sessionActive = true
         try {
             SessionLog.add(
-                svc.startSession(null, null, false, false, Prefs.audioMode, Prefs.outputType, 0, 1, 0, false)
+                svc.startSession(null, null, muteMic, false, Prefs.audioMode, Prefs.outputType, 0, 1, 0, false)
             )
         } catch (t: Throwable) {
             SessionLog.add("startSession error: ${t.message}")
@@ -635,6 +814,13 @@ class CallService : Service() {
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CHANNEL, "Auto-answer", NotificationManager.IMPORTANCE_LOW))
         nm.createNotificationChannel(NotificationChannel(CHANNEL_CTL, "Call controls", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_RING, "Incoming call screen", NotificationManager.IMPORTANCE_HIGH).apply {
+                setSound(null, null)               // the app plays its own tone
+                enableVibration(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+        )
     }
 
     private fun buildNotification(): Notification {

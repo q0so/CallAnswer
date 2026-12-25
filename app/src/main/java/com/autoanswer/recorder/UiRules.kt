@@ -47,6 +47,7 @@ fun RuleEditorDialog(
     var greeting by remember { mutableStateOf(initial?.greetingId) }
     var customDelay by remember { mutableStateOf(initial?.delaySec != null) }
     var delaySec by remember { mutableIntStateOf(initial?.delaySec ?: 5) }
+    var ringScreen by remember { mutableStateOf(initial?.ringScreen) }
     var timed by remember { mutableStateOf(initial?.timed ?: false) }
     var days by remember { mutableStateOf(initial?.days ?: Schedules.ALL_DAYS) }
     var from by remember { mutableIntStateOf(initial?.fromMin ?: (8 * 60)) }
@@ -98,6 +99,15 @@ fun RuleEditorDialog(
                 }
 
                 HorizontalDivider()
+                Text("Ring screen for these calls", style = MaterialTheme.typography.titleSmall)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = ringScreen == null, onClick = { ringScreen = null }, label = { Text("General setting") })
+                    FilterChip(selected = ringScreen == true, onClick = { ringScreen = true }, label = { Text("Always") })
+                    FilterChip(selected = ringScreen == false, onClick = { ringScreen = false }, label = { Text("Never") })
+                }
+                InfoText("Always: the call looks like an incoming call to you before the greeting. Never: the greeting starts at once.")
+
+                HorizontalDivider()
                 SwitchRow("Only at certain times", "The rule is ignored outside these days and hours.", timed) { timed = it }
                 AnimatedVisibility(visible = timed) {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -137,6 +147,7 @@ fun RuleEditorDialog(
                                     days = days,
                                     fromMin = from,
                                     toMin = to,
+                                    ringScreen = ringScreen,
                                 )
                             )
                         }

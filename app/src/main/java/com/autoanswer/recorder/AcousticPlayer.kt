@@ -38,12 +38,12 @@ object AcousticPlayer {
     private var savedAlarm = -1
 
     @Synchronized
-    fun start(ctx: Context, pcm: File, delayMs: Long, repeats: Int, gapMs: Long, tag: String) {
+    fun start(ctx: Context, pcm: File, delayMs: Long, repeats: Int, gapMs: Long, tag: String, volumePct: Int = Prefs.speakerVolume) {
         val myGen = ++gen
         state = 1
         paused = false
         val app = ctx.applicationContext
-        Thread({ playSession(app, pcm, delayMs, repeats.coerceAtLeast(1), gapMs, tag, myGen) }, "acoustic").start()
+        Thread({ playSession(app, pcm, delayMs, repeats.coerceAtLeast(1), gapMs, tag, myGen, volumePct) }, "acoustic").start()
     }
 
     /** Stops playback and any wait. Safe to call at any time. */
@@ -90,7 +90,7 @@ object AcousticPlayer {
         return sa
     }
 
-    private fun playSession(ctx: Context, pcm: File, delayMs: Long, repeats: Int, gapMs: Long, tag: String, g: Int) {
+    private fun playSession(ctx: Context, pcm: File, delayMs: Long, repeats: Int, gapMs: Long, tag: String, g: Int, volumePct: Int) {
         val am = ctx.getSystemService(AudioManager::class.java)
         var track: AudioTrack? = null
         var counted = false
@@ -109,7 +109,7 @@ object AcousticPlayer {
                 activeSessions++
                 counted = true
             }
-            val wanted = (maxV * Prefs.speakerVolume / 100f).roundToInt().coerceIn(1, maxV)
+            val wanted = (maxV * volumePct / 100f).roundToInt().coerceIn(1, maxV)
             runCatching { am.setStreamVolume(AudioManager.STREAM_ALARM, wanted, 0) }
 
             val attrs = AudioAttributes.Builder()

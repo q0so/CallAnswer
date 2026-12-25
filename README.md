@@ -25,6 +25,20 @@ If the optimised build ever misbehaves, set `isMinifyEnabled = false` in `app/bu
 - **Recording** - off / calls the app answers / **all calls** (incoming, outgoing and ongoing). **Record both sides** captures your voice and the
   other person's. Files are `call_date_time_in|out_number.wav`.
 
+## Ring screen (the app answers, you decide)
+Settings > Ring screen. When on, the app still answers the call, but to you it looks like an incoming call:
+- **What you see:** phone locked or idle -> a full-screen call screen; another app in use -> a call notification that slides in from the top
+  (system-drawn). Answer / Reject exactly like a real call. Android 14+ needs "full-screen notifications" allowed (the page has a button;
+  the Fix button in Answering helpers can also grant it through Shizuku).
+- **What the caller hears:** a ring tone from the **Ring tones** library (separate from the greetings), repeating.
+- **What you hear:** the phone ringtone, a tone from the list, or the same tone the caller hears (plus optional vibration).
+- **Answer** = you talk to the caller (tone stops, microphone and call volume come back). **Reject** = hang up or hand over to the auto-reply
+  (your choice). Nobody decides in time (time limit and/or repeat limit) = hang up or auto-reply (your choice).
+- **Rules per number** can force the ring screen on or off for specific numbers.
+- **Look:** presets (Material You / One UI style / HyperOS style), caller name colour, style (plain / liquid glass / gradient), your own font (.ttf),
+  background (Material You / colour / your image / generated random Material You artwork, with blur), 13 button shapes for Answer and Reject,
+  colours, size, tap or swipe-up, shake / pulse / ripple / bounce animations, labels, corner layout. A live preview is at the top of the page.
+
 ## Deciding what happens to an incoming call
 1. **Rules per number** (first enabled match wins): applies to specific numbers / saved contacts / unknown numbers / everyone;
    action = normal behaviour / answer / **reject** / leave ringing / manual only; its own greeting; its own start delay; optional days + hours.
