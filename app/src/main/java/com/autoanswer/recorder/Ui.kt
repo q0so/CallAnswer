@@ -12,6 +12,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -108,6 +109,9 @@ fun MainScreen(a: Actions, tick: Int, importing: Boolean) {
     var dest by rememberSaveable { mutableStateOf(Dest.HOME) }
     var back by rememberSaveable { mutableStateOf(Dest.HOME) }       // where a sub page returns to
     val scroll = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    // Scroll positions live here (outside the page transition) so coming back from a sub page restores the place.
+    val homeScroll = rememberScrollState()
+    val settingsScroll = rememberScrollState()
 
     val isSub = dest == Dest.GREETINGS || dest == Dest.RINGSCREEN
     val openSub: (Dest) -> Unit = { target ->
@@ -157,10 +161,10 @@ fun MainScreen(a: Actions, tick: Int, importing: Boolean) {
             label = "dest"
         ) { d ->
             when (d) {
-                Dest.HOME -> HomeTab(a, tick, openGreetings)
+                Dest.HOME -> HomeTab(a, tick, openGreetings, homeScroll)
                 Dest.RECORDINGS -> RecordingsTab(a)
                 Dest.LOG -> LogTab()
-                Dest.SETTINGS -> SettingsTab(a, tick, openGreetings, openRing)
+                Dest.SETTINGS -> SettingsTab(a, tick, openGreetings, openRing, settingsScroll)
                 Dest.GREETINGS -> GreetingsPage(a, importing)
                 Dest.RINGSCREEN -> RingPage(a, tick)
             }

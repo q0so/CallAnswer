@@ -5,12 +5,17 @@ import android.app.Notification
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 
 /**
- * Notification listener used only as a last-resort way to answer a normal call on phones that ignore the
- * regular answer API (some Samsung phones): it presses "Answer" in the phone app's incoming-call notification.
+ * Notification listener with two jobs:
+ *  1. last-resort way to answer a normal call on phones that ignore the regular answer API (some Samsung phones):
+ *     it presses "Answer" in the phone app's incoming-call notification;
+ *  2. notices when a WhatsApp / Telegram call is connected (their ongoing-call notification), so the greeting
+ *     controls can be offered for that call.
  *
  * The class keeps its old name so notification access that was already granted stays valid.
  */
@@ -43,8 +48,23 @@ class VoipAnswerService : NotificationListenerService() {
         try { NotificationListenerService.requestRebind(ComponentName(this, VoipAnswerService::class.java)) } catch (_: Throwable) {}
     }
 
+    private val main = Handler(Looper.getMainLooper())
+    private val voipKeys = HashSet<String>()
+
     override fun onNotificationPosted(sbn: StatusBarNotification) {
-        // Nothing to do: notifications are only read on demand.
+        val app = CallWords.voipPackages[sbn.packageName] ?: return
+        val n = sbn.notification ?: return
+        val chan = n.channelId.orEmpty()
+        val callish = n.category == Notification.CATEGORY_CALL ||
+            chan.contains("call", ignoreCase = true) || chan.contains("voip", ignoreCase = true)
+        if (!callish) return
+        if (findAnswer(n) != null) return                       // still ringing: only a connected call counts
+        if (voipKeys.add(sbn.key)) main.post { CallService.instance?.onVoipCall(true, app) }
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        val app = CallWords.voipPackages[sbn.packageName] ?: return
+        if (voipKeys.remove(sbn.key) && voipKeys.isEmpty()) main.post { CallService.instance?.onVoipCall(false, app) }
     }
 
     private fun answerDialer(): Boolean {

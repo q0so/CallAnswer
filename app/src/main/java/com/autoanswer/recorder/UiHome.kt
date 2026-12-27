@@ -9,6 +9,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -41,14 +43,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 @Composable
-fun HomeTab(a: Actions, tick: Int, openGreetings: () -> Unit) {
+fun HomeTab(a: Actions, tick: Int, openGreetings: () -> Unit, scroll: ScrollState) {
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp),
+        Modifier.fillMaxSize().verticalScroll(scroll).padding(horizontal = 16.dp).padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Appear(0) { StatusCard(a) }
@@ -83,7 +86,8 @@ private fun StatusCard(a: Actions) {
         tween(450), label = "statusFg"
     )
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        // the whole card is the switch: a tap anywhere on it turns the service on or off
+        modifier = Modifier.fillMaxWidth().clip(MaterialTheme.shapes.extraLarge).clickable { a.onToggle(!active) },
         shape = MaterialTheme.shapes.extraLarge,
         colors = CardDefaults.cardColors(containerColor = container, contentColor = content),
     ) {

@@ -27,6 +27,7 @@ object ShellEnv {
         try {
             val c = fromManualThread(atClass)
             how = "manual ActivityThread"
+            fixAttribution(atClass, c)
             return c
         } catch (t: Throwable) {
             errors.append("manual: ${t.javaClass.simpleName}: ${t.message}; ")
@@ -37,7 +38,9 @@ object ShellEnv {
             val at = atClass.getMethod("systemMain").invoke(null)
             val sys = atClass.getMethod("getSystemContext").invoke(at) as Context
             how = "ActivityThread.systemMain"
-            return FakeContext(sys)
+            val c = FakeContext(sys)
+            fixAttribution(atClass, c)
+            return c
         } catch (t: Throwable) {
             errors.append("systemMain: ${t.javaClass.simpleName}: ${t.cause?.message ?: t.message}; ")
         }
@@ -48,12 +51,28 @@ object ShellEnv {
                 ?: error("no current ActivityThread")
             val sys = atClass.getMethod("getSystemContext").invoke(at) as Context
             how = "currentActivityThread"
-            return FakeContext(sys)
+            val c = FakeContext(sys)
+            fixAttribution(atClass, c)
+            return c
         } catch (t: Throwable) {
             errors.append("current: ${t.javaClass.simpleName}: ${t.message}")
         }
         how = "FAILED"
         throw IllegalStateException("could not create a shell Context ($errors)")
+    }
+
+    /**
+     * Android 16 checks that the package named in an audio client's attribution is really the calling uid's:
+     * make the thread's "initial application" use the shell context, so tracks and audio policies are accepted.
+     */
+    private fun fixAttribution(atClass: Class<*>, ctx: Context) {
+        runCatching {
+            val at = atClass.getMethod("currentActivityThread").invoke(null) ?: return
+            val app = android.app.Application()
+            val baseField = android.content.ContextWrapper::class.java.getDeclaredField("mBase").apply { isAccessible = true }
+            baseField.set(app, ctx)
+            atClass.getDeclaredField("mInitialApplication").apply { isAccessible = true }.set(at, app)
+        }
     }
 
     private fun fromManualThread(atClass: Class<*>): Context {

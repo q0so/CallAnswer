@@ -1,6 +1,7 @@
 package com.autoanswer.recorder
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -55,9 +56,9 @@ import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
 
 @Composable
-fun SettingsTab(a: Actions, tick: Int, openGreetings: () -> Unit, openRing: () -> Unit) {
+fun SettingsTab(a: Actions, tick: Int, openGreetings: () -> Unit, openRing: () -> Unit, scroll: ScrollState) {
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 24.dp),
+        Modifier.fillMaxSize().verticalScroll(scroll).padding(horizontal = 16.dp).padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         Appear(0) { CallsCard() }
@@ -69,9 +70,10 @@ fun SettingsTab(a: Actions, tick: Int, openGreetings: () -> Unit, openRing: () -
         Appear(6) { PlaybackCard() }
         Appear(7) { SilenceCard() }
         Appear(8) { GreetingsLinkCard(openGreetings) }
-        Appear(9) { HelpersCard(a, tick) }
-        Appear(10) { StorageCard(a) }
-        Appear(11) { AdvancedCard() }
+        Appear(9) { VoipCard(a, tick) }
+        Appear(10) { HelpersCard(a, tick) }
+        Appear(11) { StorageCard(a) }
+        Appear(12) { AdvancedCard() }
     }
 }
 
@@ -377,6 +379,37 @@ private fun RuleRow(r: Rule, onUp: (() -> Unit)?, onEdit: () -> Unit) {
                 Prefs.rules = Prefs.rules.map { if (it.id == r.id) it.copy(enabled = on) else it }
                 Prefs.save()
             }
+        )
+    }
+}
+
+// ---------------------------------------------------------------------- WhatsApp / Telegram
+
+@Composable
+private fun VoipCard(a: Actions, tick: Int) {
+    val listenerOk = remember(tick, ShizukuHelper.prepareVersion) { a.listenerEnabled() }
+    SectionCard("WhatsApp & Telegram calls", Icons.Rounded.Phone) {
+        SwitchRow(
+            "Greeting controls in these calls",
+            "When a WhatsApp or Telegram call connects, a notification lets you play a greeting INTO the call " +
+                "(Play / Pause, Talk, Other greeting). The other person hears it as if it came from your microphone.",
+            Prefs.voipInject
+        ) { Prefs.voipInject = it; Prefs.save() }
+        AnimatedVisibility(visible = Prefs.voipInject) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                SwitchRow(
+                    "Play the greeting automatically",
+                    "As soon as the call connects (after the greeting start delay of Greeting playback).",
+                    Prefs.voipAuto
+                ) { Prefs.voipAuto = it; Prefs.save() }
+                CheckRow(listenerOk, "Notification access (detects the connected call)", "Grant") { a.openListenerSettings() }
+                CheckRow(ShizukuHelper.bound, "Shizuku connected (needed for the audio routing)", "Open Shizuku") { a.openShizuku() }
+            }
+        }
+        InfoText(
+            "Works like the VirtuMic virtual microphone: Android 13 or newer, Shizuku running. While the greeting plays, your own " +
+                "microphone is replaced; press Talk (or wait for the end) to get it back. These calls cannot be recorded or " +
+                "answered automatically, and the app must be switched on."
         )
     }
 }

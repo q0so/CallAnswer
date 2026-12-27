@@ -112,7 +112,7 @@ fun IncomingCallScreen(
                 Box(
                     Modifier
                         .size(if (preview) 84.dp else 124.dp)
-                        .clip(PolarShape(avatarShape.radius))
+                        .clip(PolarShape(avatarShape))
                         .background(if (ui.bgMode == BgMode.DYNAMIC) cs.primaryContainer else Color.White.copy(alpha = 0.22f)),
                     contentAlignment = Alignment.Center
                 ) {
@@ -155,34 +155,7 @@ private fun CallerName(ui: RingUi, name: String, color: Color, family: FontFamil
             name,
             style = base.copy(brush = Brush.linearGradient(listOf(color, MaterialTheme.colorScheme.tertiary, color)))
         )
-        NameStyle.GLASS -> GlassPanel { Text(name, style = base, color = color) }
     }
-}
-
-/** "Liquid glass": a translucent, softly lit pane with a bright rim. */
-@Composable
-fun GlassPanel(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
-    val shape = RoundedCornerShape(36.dp)
-    Box(
-        modifier
-            .clip(shape)
-            .background(Brush.verticalGradient(listOf(Color.White.copy(alpha = 0.30f), Color.White.copy(alpha = 0.08f))))
-            .drawBehind {
-                drawRoundRect(
-                    brush = Brush.verticalGradient(
-                        listOf(Color.White.copy(alpha = 0.38f), Color.Transparent),
-                        endY = size.height * 0.55f
-                    ),
-                    cornerRadius = CornerRadius(36.dp.toPx())
-                )
-            }
-            .border(
-                1.5.dp,
-                Brush.linearGradient(listOf(Color.White.copy(alpha = 0.9f), Color.White.copy(alpha = 0.08f), Color.White.copy(alpha = 0.5f))),
-                shape
-            )
-            .padding(horizontal = 28.dp, vertical = 14.dp)
-    ) { content() }
 }
 
 // ---------------------------------------------------------------------------------------------------- background
@@ -252,7 +225,7 @@ fun GeneratedBackground(gen: BgGen, seed: Int, modifier: Modifier = Modifier) {
                 val shape = BtnShape.entries[rnd.nextInt(BtnShape.entries.size)]
                 val c = palette[rnd.nextInt(palette.size)]
                 val r = min(w, h) * (0.12f + rnd.nextFloat() * 0.32f)
-                val path = polarPath(shape.radius, rnd.nextFloat() * w, rnd.nextFloat() * h, r, rnd.nextFloat() * 360f)
+                val path = shape.path(rnd.nextFloat() * w, rnd.nextFloat() * h, r, rnd.nextFloat() * 360f)
                 drawPath(path, c.copy(alpha = 0.38f))
             }
             BgGen.WAVES -> repeat(5) { i ->
@@ -283,6 +256,8 @@ private fun ButtonsRow(ui: RingUi, preview: Boolean, onAnswer: () -> Unit, onRej
     val cs = MaterialTheme.colorScheme
     val answerColor = if (ui.answerColor != 0) Color(ui.answerColor) else cs.primary
     val rejectColor = if (ui.rejectColor != 0) Color(ui.rejectColor) else cs.error
+    val answerIcon = if (ui.answerIconColor != 0) Color(ui.answerIconColor) else null
+    val rejectIcon = if (ui.rejectIconColor != 0) Color(ui.rejectIconColor) else null
     val size = (if (preview) ui.btnSize * 0.7f else ui.btnSize.toFloat()).dp
     val arrangement = if (ui.spread) Arrangement.SpaceBetween else Arrangement.spacedBy(56.dp, Alignment.CenterHorizontally)
     Row(
@@ -290,9 +265,9 @@ private fun ButtonsRow(ui: RingUi, preview: Boolean, onAnswer: () -> Unit, onRej
         horizontalArrangement = arrangement,
         verticalAlignment = Alignment.Bottom
     ) {
-        CallButton(ui.rejectShape, rejectColor, size, ui.rejectAnim, Icons.Rounded.CallEnd, "Decline", ui.showLabels,
+        CallButton(ui.rejectShape, rejectColor, rejectIcon, size, ui.rejectAnim, Icons.Rounded.CallEnd, "Decline", ui.showLabels,
             ui.interaction == Interaction.SWIPE, preview, onBg, onReject)
-        CallButton(ui.answerShape, answerColor, size, ui.answerAnim, Icons.Rounded.Call, "Answer", ui.showLabels,
+        CallButton(ui.answerShape, answerColor, answerIcon, size, ui.answerAnim, Icons.Rounded.Call, "Answer", ui.showLabels,
             ui.interaction == Interaction.SWIPE, preview, onBg, onAnswer)
     }
 }
@@ -301,6 +276,7 @@ private fun ButtonsRow(ui: RingUi, preview: Boolean, onAnswer: () -> Unit, onRej
 private fun CallButton(
     shape: BtnShape,
     color: Color,
+    iconColor: Color?,
     size: Dp,
     anim: BtnAnim,
     icon: ImageVector,
@@ -337,8 +313,8 @@ private fun CallButton(
     val scope = rememberCoroutineScope()
     val thresholdPx = with(LocalDensity.current) { 90.dp.toPx() }
     val trigger by rememberUpdatedState(onTrigger)
-    val clipShape = remember(shape) { PolarShape(shape.radius) }
-    val iconColor = if (color.luminance() > 0.55f) Color.Black else Color.White
+    val clipShape = remember(shape) { PolarShape(shape) }
+    val tint = iconColor ?: if (color.luminance() > 0.55f) Color.Black else Color.White
 
     val input: Modifier = when {
         preview -> Modifier
@@ -389,7 +365,7 @@ private fun CallButton(
                     .then(input),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(icon, label, Modifier.size(size * 0.45f), tint = iconColor)
+                Icon(icon, label, Modifier.size(size * 0.45f), tint = tint)
             }
         }
         if (showLabel) {

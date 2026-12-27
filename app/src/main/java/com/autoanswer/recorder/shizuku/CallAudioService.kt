@@ -7,6 +7,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
+import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import com.autoanswer.recorder.ICallAudioService
@@ -39,6 +40,7 @@ class CallAudioService : ICallAudioService.Stub() {
         private const val USAGE_CALL_ASSISTANT = 17
         private const val CALL_REDIRECT_PSTN = 1
         private const val SRC_VOICE_UPLINK = 2
+        private const val VOIP_RATE = 48000
         private const val SRC_VOICE_DOWNLINK = 3
         private const val SRC_VOICE_CALL = 4
     }
@@ -59,6 +61,14 @@ class CallAudioService : ICallAudioService.Stub() {
     private var rec2: AudioRecord? = null              // second recorder when both sides are captured separately
     private var sessMuteMic = false
     private var sessOutputType = -1
+
+    // WhatsApp / Telegram: the greeting goes into the apps' microphone input through an audio policy
+    private var voipMode = false
+    private var vPolicy: Any? = null
+    private val voipLock = Any()
+    private var playData = ShortArray(0)       // what the play thread writes (converted to the track's format)
+    private var playRate = RATE
+    private var playChannels = 1
 
     /** One chunk of greeting audio sent into the call, kept so a caller-only recording can be mixed with it. */
     private class Seg(val startRec: Long, val data: ShortArray, val off: Int, val len: Int)
@@ -204,9 +214,10 @@ class CallAudioService : ICallAudioService.Stub() {
      */
     private fun beginPlayback(delayMs: Int, repeats: Int, gapMs: Int, note: (String) -> Unit) {
         playGen++
+        if (greeting.isEmpty()) { playStateValue = 0; return }
+        if (voipMode) { beginVoipPlayback(delayMs, repeats, gapMs, note); return }
         val am = audioManager()
         val ctx = ShellEnv.context
-        if (greeting.isEmpty()) { playStateValue = 0; return }
         val interceptable = try {
             AudioManager::class.java.getMethod("isPstnCallAudioInterceptable").invoke(am).toString()
         } catch (_: Throwable) { "unknown" }
@@ -259,6 +270,151 @@ class CallAudioService : ICallAudioService.Stub() {
         return r.toString().trim()
     }
 
+    // ---------------------------------------------------------------- WhatsApp / Telegram
+
+    @Synchronized
+    override fun startVoipSession(): String {
+        stopInternal()
+        greeting = ShortArray(0)
+        segs.clear()
+        playStateValue = 0
+        paused = false
+        sessMuteMic = false
+        running = true
+        voipMode = true
+        return "VoIP session ready: the audio policy is created when a greeting starts"
+    }
+
+    private fun beginVoipPlayback(delayMs: Int, repeats: Int, gapMs: Int, note: (String) -> Unit) {
+        if (track == null) {
+            track = openVoipTrack(note)
+            if (track == null) {
+                injectStatus = "BLOCKED: the audio policy could not be registered"
+                playStateValue = -1
+                return
+            }
+            note("virtual microphone ready")
+        } else {
+            runCatching { track?.pause(); track?.flush(); track?.play() }
+        }
+        val t = track ?: return
+        playRate = VOIP_RATE
+        playChannels = t.channelCount.coerceIn(1, 2)
+        playData = convertForVoip(greeting, playChannels)
+        val g = playGen
+        paused = false
+        playStateValue = 1
+        playThread = Thread({ playLoop(t, delayMs, repeats, gapMs, g) }, "play").also { it.start() }
+    }
+
+    /** 16 kHz mono PCM -> 48 kHz (linear interpolation), duplicated into [channels] channels. */
+    private fun convertForVoip(src: ShortArray, channels: Int): ShortArray {
+        val n = src.size
+        val out = ShortArray(n * 3 * channels)
+        var o = 0
+        for (i in 0 until n) {
+            val a = src[i].toInt()
+            val b = if (i + 1 < n) src[i + 1].toInt() else a
+            for (k in 0 until 3) {
+                val v = (a + (b - a) * k / 3).toShort()
+                for (c in 0 until channels) out[o++] = v
+            }
+        }
+        return out
+    }
+
+    /**
+     * Registers a loop-back "injector" audio policy that replaces the microphone input of every app that records with the
+     * usual capture presets (VoIP apps use VOICE_COMMUNICATION), and returns the AudioTrack that feeds it.
+     * Everything goes through reflection: these are system APIs. Needs MODIFY_AUDIO_ROUTING (the shell has it), Android 13+.
+     */
+    private fun openVoipTrack(note: (String) -> Unit): AudioTrack? {
+        closeVoip()
+        try {
+            val am = audioManager()
+            val ctx = ShellEnv.context
+
+            fun attrs(preset: Int): AudioAttributes {
+                val b = AudioAttributes.Builder()
+                AudioAttributes.Builder::class.java.getDeclaredMethod("setCapturePreset", Int::class.javaPrimitiveType).invoke(b, preset)
+                return b.build()
+            }
+
+            val ruleBuilderCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
+            val rb = ruleBuilderCls.getDeclaredConstructor().newInstance()
+            try {
+                // MIX_ROLE_INJECTOR = 1 (Android 13+)
+                ruleBuilderCls.getDeclaredMethod("setTargetMixRole", Int::class.javaPrimitiveType).invoke(rb, 1)
+            } catch (t: Throwable) {
+                note("setTargetMixRole not available (Android 13 or newer is required): ${t.root()}")
+            }
+            val addRule = ruleBuilderCls.getDeclaredMethod("addMixRule", Int::class.javaPrimitiveType, Any::class.java)
+            // RULE_MATCH_ATTRIBUTE_CAPTURE_PRESET = 1 << 1 ; DEFAULT, MIC, CAMCORDER, VOICE_RECOGNITION, VOICE_COMMUNICATION, UNPROCESSED
+            for (preset in intArrayOf(0, 1, 5, 6, 7, 9)) addRule.invoke(rb, 1 shl 1, attrs(preset))
+            val rule = ruleBuilderCls.getDeclaredMethod("build").invoke(rb) ?: error("no mixing rule")
+
+            val fmt = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(VOIP_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build()
+            val mixBuilderCls = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
+            val mb = mixBuilderCls.getDeclaredConstructor(rule.javaClass).newInstance(rule)
+            mixBuilderCls.getDeclaredMethod("setFormat", AudioFormat::class.java).invoke(mb, fmt)
+            mixBuilderCls.getDeclaredMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, 1 shl 1)   // ROUTE_FLAG_LOOP_BACK
+            val mix = mixBuilderCls.getDeclaredMethod("build").invoke(mb) ?: error("no audio mix")
+
+            val policyBuilderCls = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
+            val pb = policyBuilderCls.getDeclaredConstructor(Context::class.java).newInstance(ctx)
+            runCatching { policyBuilderCls.getDeclaredMethod("setLooper", Looper::class.java).invoke(pb, Looper.getMainLooper()) }
+            policyBuilderCls.getDeclaredMethod("addMix", mix.javaClass).invoke(pb, mix)
+            val policy = policyBuilderCls.getDeclaredMethod("build").invoke(pb) ?: error("no audio policy")
+
+            val code = AudioManager::class.java.getDeclaredMethod("registerAudioPolicy", policy.javaClass).invoke(am, policy) as Int
+            if (code != 0) {
+                note("registerAudioPolicy failed (code $code): MODIFY_AUDIO_ROUTING is missing or Android is older than 13")
+                return null
+            }
+            vPolicy = policy
+            val t = policy.javaClass.getDeclaredMethod("createAudioTrackSource", mix.javaClass).invoke(policy, mix) as AudioTrack
+            if (t.state != AudioTrack.STATE_INITIALIZED) {
+                note("the injection track did not initialise (state ${t.state})")
+                runCatching { t.release() }
+                closeVoip()
+                return null
+            }
+            t.setVolume(1f)
+            t.play()
+            note("audio policy registered: microphone capture of VoIP apps now reads the greeting (${t.channelCount} ch)")
+            return t
+        } catch (t: Throwable) {
+            note("virtual microphone failed: ${t.root()}")
+            closeVoip()
+            return null
+        }
+    }
+
+    /** Gives the real microphone back to the apps. Safe to call at any time and from any thread. */
+    private fun closeVoip() {
+        synchronized(voipLock) {
+            val p = vPolicy
+            if (voipMode) {
+                runCatching { track?.stop() }
+                runCatching { track?.release() }
+                track = null
+            }
+            if (p != null) {
+                val am = audioMgr
+                try {
+                    AudioManager::class.java.getDeclaredMethod("unregisterAudioPolicyAsync", p.javaClass).invoke(am, p)
+                } catch (_: Throwable) {
+                    runCatching { AudioManager::class.java.getDeclaredMethod("unregisterAudioPolicy", p.javaClass).invoke(am, p) }
+                }
+            }
+            vPolicy = null
+        }
+    }
+
     override fun pauseGreeting() {
         if (playStateValue != 1) return
         paused = true
@@ -279,6 +435,7 @@ class CallAudioService : ICallAudioService.Stub() {
         paused = false
         playStateValue = 0
         sessMuteMic = false
+        if (voipMode) closeVoip()
         runCatching { track?.pause(); track?.flush() }
         if (micChanged) {
             runCatching { audioMgr?.isMicrophoneMute = micWasMuted }
@@ -613,20 +770,24 @@ class CallAudioService : ICallAudioService.Stub() {
      * [g] identifies this thread: restart / another greeting / end of session make [alive] false and it exits.
      */
     private fun playLoop(t: AudioTrack, delayMs: Int, repeats: Int, gapMs: Int, g: Int) {
-        val data = greeting
+        val voip = voipMode
+        val data = if (voip) playData else greeting
+        val rate = if (voip) playRate else RATE
+        val ch = if (voip) playChannels else 1
         try {
             injectStatus = "waiting ${delayMs}ms before the greeting"
             if (!sleepAlive(delayMs.toLong(), g)) return
             t.setVolume(1f)
-            val drainMs = t.bufferSizeInFrames.toLong() * 1000 / RATE + 300     // upper bound for the queued audio to leave
+            val drainMs = t.bufferSizeInFrames.toLong() * 1000 / rate + 300     // upper bound for the queued audio to leave
+            val chunk = rate / 10 * ch
             for (n in 1..repeats) {
                 if (!alive(g)) return
-                injectStatus = "uplink OK (output type $expectedType), greeting $n/$repeats"
+                injectStatus = "${if (voip) "virtual microphone" else "uplink"} OK (output type $expectedType), greeting $n/$repeats"
                 var off = 0
                 while (alive(g) && off < data.size) {
                     if (paused) { Thread.sleep(50); continue }
-                    val len = min(RATE / 10, data.size - off)
-                    segs.add(Seg(recordedSamples, data, off, len))
+                    val len = min(chunk, data.size - off)
+                    if (!voip) segs.add(Seg(recordedSamples, data, off, len))
                     val w = t.write(data, off, len)
                     if (w < 0) break
                     off += w
@@ -636,8 +797,9 @@ class CallAudioService : ICallAudioService.Stub() {
                 if (n < repeats && !sleepAlive(gapMs.toLong(), g)) return
             }
             if (alive(g)) {
-                injectStatus = "uplink OK (output type $expectedType), greeting done"
+                injectStatus = "greeting done"
                 playStateValue = 2
+                if (voip) closeVoip()        // the greeting is over: the real microphone is back in the call
             }
         } catch (_: Throwable) {
         }
@@ -650,6 +812,8 @@ class CallAudioService : ICallAudioService.Stub() {
         running = false
         playGen++
         paused = false
+        closeVoip()
+        voipMode = false
         runCatching { rec?.stop() }
         runCatching { rec2?.stop() }
         runCatching { recThread?.join(2000) }

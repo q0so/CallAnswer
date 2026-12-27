@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.LibraryMusic
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
@@ -81,12 +82,55 @@ fun RingPage(a: Actions, tick: Int) {
 
 @Composable
 private fun PreviewCard() {
+    var confirm by remember { mutableStateOf(false) }
     SectionCard("Preview", Icons.Rounded.Palette) {
         Box(Modifier.fillMaxWidth().height(470.dp).clip(MaterialTheme.shapes.extraLarge)) {
             IncomingCallScreen(Prefs.ringUi, "Alex Morgan", "+1 555 0100", preview = true, onAnswer = {}, onReject = {})
         }
         InfoText("This is how the call looks. Everything below changes it live.")
+        OutlinedButton(onClick = { confirm = true }) {
+            Icon(Icons.Rounded.Refresh, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Reset")
+        }
     }
+    if (confirm) {
+        AlertDialog(
+            onDismissRequest = { confirm = false },
+            title = { Text("Reset the ring screen?") },
+            text = {
+                Text(
+                    "\"Look only\" sets colours, font, background, buttons and animations back to the defaults. " +
+                        "\"Look and ringing\" also resets tone choices, ringing time, vibration, volume and the Reject / time-up actions. " +
+                        "Your ring tones, and the on/off switch, stay as they are."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { resetLook(); resetBehaviour(); confirm = false }) { Text("Look and ringing") }
+            },
+            dismissButton = {
+                TextButton(onClick = { resetLook(); confirm = false }) { Text("Look only") }
+            },
+        )
+    }
+}
+
+private fun resetLook() {
+    Prefs.ringUi = RingUi()
+    Prefs.save()
+}
+
+private fun resetBehaviour() {
+    Prefs.ownerTone = OwnerTone.PHONE
+    Prefs.ownerToneId = null
+    Prefs.ringVibrate = true
+    Prefs.ringVolume = 100
+    Prefs.ringMaxRepeats = 0
+    Prefs.ringMaxSeconds = 45
+    Prefs.ringGapSec = 1
+    Prefs.ringTimeoutAction = RingEnd.AUTO_REPLY
+    Prefs.rejectAction = RingEnd.HANG_UP
+    Prefs.save()
 }
 
 // ---------------------------------------------------------------------- behaviour
@@ -244,11 +288,13 @@ private fun ButtonsCard() {
         Text("Answer button shape", style = MaterialTheme.typography.titleSmall)
         ShapePicker(ui.answerShape, if (ui.answerColor != 0) Color(ui.answerColor) else cs.primary) { s -> upd { it.copy(answerShape = s) } }
         ColorChoice("Answer colour", ui.answerColor, "Theme") { c -> upd { it.copy(answerColor = c) } }
+        ColorChoice("Answer phone icon colour", ui.answerIconColor, "Automatic") { c -> upd { it.copy(answerIconColor = c) } }
 
         HorizontalDivider()
         Text("Reject button shape", style = MaterialTheme.typography.titleSmall)
         ShapePicker(ui.rejectShape, if (ui.rejectColor != 0) Color(ui.rejectColor) else cs.error) { s -> upd { it.copy(rejectShape = s) } }
         ColorChoice("Reject colour", ui.rejectColor, "Theme") { c -> upd { it.copy(rejectColor = c) } }
+        ColorChoice("Reject phone icon colour", ui.rejectIconColor, "Automatic") { c -> upd { it.copy(rejectIconColor = c) } }
 
         HorizontalDivider()
         SliderRow("Button size", "${ui.btnSize} dp", ui.btnSize, 56, 120) { v -> Prefs.ringUi = Prefs.ringUi.copy(btnSize = v) }
@@ -290,7 +336,7 @@ private fun ShapePicker(selected: BtnShape, color: Color, onSelect: (BtnShape) -
             Box(
                 Modifier
                     .size(48.dp)
-                    .clip(PolarShape(s.radius))
+                    .clip(PolarShape(s))
                     .background(if (on) color else color.copy(alpha = 0.28f))
                     .clickable { onSelect(s) },
                 contentAlignment = Alignment.Center

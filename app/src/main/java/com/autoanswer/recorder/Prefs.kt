@@ -104,6 +104,10 @@ object Prefs {
     var rejectAction by mutableStateOf(RingEnd.HANG_UP)             // the owner pressed Reject
     var ringUi by mutableStateOf(RingUi())
 
+    // ---- WhatsApp / Telegram calls: greeting injected into the call through the virtual microphone
+    var voipInject by mutableStateOf(false)
+    var voipAuto by mutableStateOf(false)
+
     // ---- per-number rules
     var rulesEnabled by mutableStateOf(true)
     var rules by mutableStateOf<List<Rule>>(emptyList())
@@ -176,6 +180,8 @@ object Prefs {
         rejectAction = runCatching { RingEnd.valueOf(sp.getString("rejectAction", "HANG_UP") ?: "HANG_UP") }
             .getOrDefault(RingEnd.HANG_UP)
         ringUi = ringUiFromJson(sp.getString("ringUi", null))
+        voipInject = sp.getBoolean("voipInject", false)
+        voipAuto = sp.getBoolean("voipAuto", false)
         rulesEnabled = sp.getBoolean("rulesOn", true)
         rules = rulesFromJson(sp.getString("rules", null))
         scheduleGate = sp.getBoolean("schedOn", false)
@@ -233,6 +239,8 @@ object Prefs {
             .putString("ringTimeout", ringTimeoutAction.name)
             .putString("rejectAction", rejectAction.name)
             .putString("ringUi", ringUiToJson(ringUi))
+            .putBoolean("voipInject", voipInject)
+            .putBoolean("voipAuto", voipAuto)
             .putBoolean("rulesOn", rulesEnabled)
             .putString("rules", rulesToJson(rules))
             .remove("wa").remove("tg").remove("voipGreeting")

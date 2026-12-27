@@ -54,9 +54,14 @@ class CallService : Service() {
         const val ACTION_PLAY_PAUSE = "com.autoanswer.recorder.PLAY_PAUSE"
         const val ACTION_RESTART = "com.autoanswer.recorder.RESTART"
         const val ACTION_PLAY_GREETING = "com.autoanswer.recorder.PLAY_GREETING"
+        const val ACTION_TALK = "com.autoanswer.recorder.TALK"
         const val ACTION_RING_ANSWER = "com.autoanswer.recorder.RING_ANSWER"
         const val ACTION_RING_DECLINE = "com.autoanswer.recorder.RING_DECLINE"
         const val EXTRA_GREETING_ID = "greeting_id"
+
+        /** The running service, so the notification listener can tell it about WhatsApp / Telegram calls. */
+        @Volatile var instance: CallService? = null
+            private set
 
         fun start(ctx: Context) {
             ContextCompat.startForegroundService(ctx, Intent(ctx, CallService::class.java))
@@ -94,6 +99,8 @@ class CallService : Service() {
     private var watcher: Thread? = null
     private var ctlThread: Thread? = null
     private var ringThread: Thread? = null
+    @Volatile private var voipActive = false
+    private var voipApp = ""
     @Volatile private var ringPhase = false
     @Volatile private var ringStartMs = 0L
 
@@ -121,6 +128,7 @@ class CallService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         Prefs.init(this)
         SessionLog.init(this)
         ShizukuHelper.init(this)
@@ -160,6 +168,7 @@ class CallService : Service() {
             ACTION_PLAY_PAUSE -> ctlPlayPause()
             ACTION_RESTART -> ctlStart(null)
             ACTION_PLAY_GREETING -> ctlStart(intent?.getStringExtra(EXTRA_GREETING_ID))
+            ACTION_TALK -> ctlTalk()
             ACTION_RING_ANSWER -> ownerAnswer()
             ACTION_RING_DECLINE -> ownerDecline()
         }
@@ -167,6 +176,7 @@ class CallService : Service() {
     }
 
     override fun onDestroy() {
+        instance = null
         runCatching { tm.unregisterTelephonyCallback(callback) }
         runCatching { unregisterReceiver(phoneReceiver) }
         cancelPending()
@@ -663,18 +673,18 @@ class CallService : Service() {
 
     private fun startControls() {
         if (ringPhase) return                         // the ring screen is showing: no second notification
-        if (!(Prefs.callControls || answeredByUs)) return
+        if (!(Prefs.callControls || answeredByUs || voipActive)) return
         postControls(0)                    // the poll thread below fills in the real state a moment later
         ctlThread?.interrupt()
         ctlThread = Thread({
             try {
                 var last = ""
-                while (callActive) {
+                while (callActive || voipActive) {
                     val st = engineState()
                     val key = "$st|$lastGreetingLabel"
                     if (key != last) {
                         last = key
-                        main.post { if (callActive) postControls(st) }
+                        main.post { if (callActive || voipActive) postControls(st) }
                     }
                     Thread.sleep(800)
                 }
@@ -697,6 +707,7 @@ class CallService : Service() {
 
     private fun postControls(state: Int) {
         val title = when {
+            voipActive -> "$voipApp call"
             answeredByUs -> "Call answered by the app"
             callIncoming -> "Incoming call in progress"
             else -> "Outgoing call"
@@ -726,7 +737,11 @@ class CallService : Service() {
             .setSilent(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .addAction(0, playLabel, actionIntent(11, ACTION_PLAY_PAUSE))
-            .addAction(0, "Restart", actionIntent(12, ACTION_RESTART))
+            .addAction(
+                0,
+                if (voipActive) "Talk" else "Restart",
+                actionIntent(if (voipActive) 14 else 12, if (voipActive) ACTION_TALK else ACTION_RESTART)
+            )
             .addAction(0, "Other greeting", pick)
             .build()
         runCatching { getSystemService(NotificationManager::class.java).notify(CTL_ID, n) }
@@ -746,12 +761,50 @@ class CallService : Service() {
         }
     }
 
+    /** "Talk": stop the greeting and give the real microphone back (works for VoIP calls, harmless otherwise). */
+    private fun ctlTalk() {
+        worker.execute {
+            val svc = ShizukuHelper.service
+            runCatching { svc?.stopGreeting() }
+            runCatching { svc?.releaseToOwner() }
+            SessionLog.add("Greeting stopped: your microphone is back in the call")
+            main.post { if (callActive || voipActive) postControls(0) }
+        }
+    }
+
+    /**
+     * A WhatsApp / Telegram call connected or ended (reported by the notification listener, on the main thread).
+     * Offers the greeting controls for it; the greeting goes in through the virtual microphone.
+     */
+    fun onVoipCall(active: Boolean, app: String) {
+        if (!Prefs.voipInject) return
+        if (active) {
+            if (voipActive || callActive) return
+            voipActive = true
+            voipApp = app
+            lastGreetingFile = null
+            lastGreetingLabel = ""
+            SessionLog.add("$app call connected: greeting controls are on")
+            startControls()
+            if (Prefs.voipAuto) {
+                worker.execute { startManualPlayback(null, Prefs.greetingDelaySec * 1000) }
+            }
+        } else if (voipActive) {
+            voipActive = false
+            stopControls()
+            if (sessionActive) endSession()
+            lastGreetingFile = null
+            lastGreetingLabel = ""
+            SessionLog.add("$app call ended")
+        }
+    }
+
     private fun ctlStart(greetingId: String?) {
         worker.execute { startManualPlayback(greetingId) }
     }
 
     /** Plays a greeting from the start: the given library greeting, otherwise the last one / the one the rules choose. */
-    private fun startManualPlayback(greetingId: String?) {
+    private fun startManualPlayback(greetingId: String?, delayMs: Int = 0) {
         val (file, label) = when {
             greetingId != null -> {
                 val g = Prefs.greetings.firstOrNull { it.id == greetingId }
@@ -779,20 +832,22 @@ class CallService : Service() {
         var pfd: ParcelFileDescriptor? = null
         try {
             pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-            SessionLog.add(svc.playGreeting(pfd, 0, Prefs.repeatCount, gapMs))
+            SessionLog.add(svc.playGreeting(pfd, delayMs, Prefs.repeatCount, gapMs))
         } catch (t: Throwable) {
             SessionLog.add("playGreeting error: ${t.message}")
         } finally {
             runCatching { pfd?.close() }
         }
         val st = try { svc.playState() } catch (_: Throwable) { 0 }
-        if (st == -1 && Prefs.speakerFallback) {
+        if (st == -1 && voipActive) {
+            SessionLog.add("The greeting could not be injected into this $voipApp call (needs Android 13+, Shizuku and the audio-routing permission)")
+        } else if (st == -1 && Prefs.speakerFallback) {
             SessionLog.add("Call-line injection is not available -> playing through the loudspeaker")
             usedAcoustic = true
             AcousticPlayer.start(this, file, 0L, Prefs.repeatCount, gapMs.toLong(), "Call")
         }
         val now = engineState()
-        main.post { if (callActive) postControls(now) }
+        main.post { if (callActive || voipActive) postControls(now) }
     }
 
     /** Controls-only calls have no Shizuku session yet: start one (no recording, microphone untouched). */
@@ -801,7 +856,8 @@ class CallService : Service() {
         sessionActive = true
         try {
             SessionLog.add(
-                svc.startSession(null, null, muteMic, false, Prefs.audioMode, Prefs.outputType, 0, 1, 0, false)
+                if (voipActive) svc.startVoipSession()
+                else svc.startSession(null, null, muteMic, false, Prefs.audioMode, Prefs.outputType, 0, 1, 0, false)
             )
         } catch (t: Throwable) {
             SessionLog.add("startSession error: ${t.message}")

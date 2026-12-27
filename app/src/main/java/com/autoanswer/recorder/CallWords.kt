@@ -8,6 +8,16 @@ object CallWords {
         "com.google.android.dialer", "com.android.dialer", "com.android.server.telecom"
     )
 
+    /** WhatsApp / Telegram packages -> name shown to the user (their calls can get the greeting injected). */
+    val voipPackages: Map<String, String> = mapOf(
+        "com.whatsapp" to "WhatsApp",
+        "com.whatsapp.w4b" to "WhatsApp Business",
+        "org.telegram.messenger" to "Telegram",
+        "org.telegram.messenger.web" to "Telegram",
+        "org.telegram.messenger.beta" to "Telegram",
+        "org.thunderdog.challegram" to "Telegram X",
+    )
+
     // Arabic words are written as escapes so the file never depends on source encoding.
     // answer: answer / accept / pick up + Arabic (rad, ijaba, qubul, istiqbal) + es/fr/tr/de/pt
     val answerRx = Regex(

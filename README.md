@@ -35,9 +35,17 @@ Settings > Ring screen. When on, the app still answers the call, but to you it l
 - **Answer** = you talk to the caller (tone stops, microphone and call volume come back). **Reject** = hang up or hand over to the auto-reply
   (your choice). Nobody decides in time (time limit and/or repeat limit) = hang up or auto-reply (your choice).
 - **Rules per number** can force the ring screen on or off for specific numbers.
-- **Look:** presets (Material You / One UI style / HyperOS style), caller name colour, style (plain / liquid glass / gradient), your own font (.ttf),
-  background (Material You / colour / your image / generated random Material You artwork, with blur), 13 button shapes for Answer and Reject,
-  colours, size, tap or swipe-up, shake / pulse / ripple / bounce animations, labels, corner layout. A live preview is at the top of the page.
+- **Look:** presets (Material You / One UI style / HyperOS style), caller name colour, style (plain / gradient), your own font (.ttf),
+  background (Material You / colour / your image / generated random Material You artwork, with blur), 13 soft-cornered button shapes for Answer and Reject,
+  colours (button and phone icon), size, tap or swipe-up, shake / pulse / ripple / bounce animations, labels, corner layout. A live preview and a **Reset** button (look only, or look + ringing settings) are at the top of the page.
+
+## WhatsApp & Telegram calls (virtual microphone)
+Settings > WhatsApp & Telegram calls. When one of these calls connects (the app sees their ongoing-call notification, so **Notification access**
+is needed) a notification offers **Play / Pause**, **Talk** and **Other greeting**. The greeting is injected into the call itself with the
+"virtual microphone" technique of the VirtuMic project: through Shizuku the app registers a system audio policy that replaces the microphone
+input of recording apps with the greeting, and removes it again when the greeting ends or when you press **Talk**. Needs Android 13+.
+While the greeting plays your own microphone is replaced. These calls cannot be recorded or auto-answered. "Play automatically" starts the
+greeting as soon as the call connects. The Log tab reports each step (policy registered, track created, errors).
 
 ## Deciding what happens to an incoming call
 1. **Rules per number** (first enabled match wins): applies to specific numbers / saved contacts / unknown numbers / everyone;
