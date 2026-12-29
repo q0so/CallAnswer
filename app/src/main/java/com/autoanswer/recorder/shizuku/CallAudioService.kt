@@ -273,13 +273,13 @@ class CallAudioService : ICallAudioService.Stub() {
     // ---------------------------------------------------------------- WhatsApp / Telegram
 
     @Synchronized
-    override fun startVoipSession(): String {
+    override fun startVoipSession(keepMuted: Boolean): String {
         stopInternal()
         greeting = ShortArray(0)
         segs.clear()
         playStateValue = 0
         paused = false
-        sessMuteMic = false
+        sessMuteMic = keepMuted
         running = true
         voipMode = true
         return "VoIP session ready: the audio policy is created when a greeting starts"
@@ -571,6 +571,9 @@ class CallAudioService : ICallAudioService.Stub() {
         step("Xiaomi: show on lock screen", "cmd appops set $pkg 10020 allow")
         step("Xiaomi: autostart", "cmd appops set $pkg 10008 allow")
         step("full-screen call notification", "cmd appops set $pkg USE_FULL_SCREEN_INTENT allow")
+        for (perm in listOf("POST_NOTIFICATIONS", "READ_PHONE_STATE", "ANSWER_PHONE_CALLS", "READ_CONTACTS", "READ_CALL_LOG")) {
+            step("permission $perm", "pm grant $pkg android.permission.$perm")
+        }
         step("notification access", "cmd notification allow_listener $listener")
 
         val cur = sh("settings get secure enabled_accessibility_services").trim()
@@ -799,7 +802,7 @@ class CallAudioService : ICallAudioService.Stub() {
             if (alive(g)) {
                 injectStatus = "greeting done"
                 playStateValue = 2
-                if (voip) closeVoip()        // the greeting is over: the real microphone is back in the call
+                if (voip && !sessMuteMic) closeVoip()   // greeting over: the real microphone is back (unless it must stay silent)
             }
         } catch (_: Throwable) {
         }

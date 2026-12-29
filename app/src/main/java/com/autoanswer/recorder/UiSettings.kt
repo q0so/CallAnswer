@@ -398,8 +398,14 @@ private fun VoipCard(a: Actions, tick: Int) {
         AnimatedVisibility(visible = Prefs.voipInject) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SwitchRow(
+                    "Answer these calls automatically",
+                    "Same rules as normal calls: rules per number, schedules, who to answer, reject, ring screen, greeting, " +
+                        "delays, repeats and hang-up. The greeting or ring tone then goes into the call.",
+                    Prefs.voipAnswer
+                ) { Prefs.voipAnswer = it; Prefs.save(); if (it && ShizukuHelper.bound) a.fixDevice() }
+                SwitchRow(
                     "Play the greeting automatically",
-                    "As soon as the call connects (after the greeting start delay of Greeting playback).",
+                    "For calls you answer yourself: it starts as soon as the call connects (after the greeting start delay).",
                     Prefs.voipAuto
                 ) { Prefs.voipAuto = it; Prefs.save() }
                 CheckRow(listenerOk, "Notification access (detects the connected call)", "Grant") { a.openListenerSettings() }
@@ -408,8 +414,9 @@ private fun VoipCard(a: Actions, tick: Int) {
         }
         InfoText(
             "Works like the VirtuMic virtual microphone: Android 13 or newer, Shizuku running. While the greeting plays, your own " +
-                "microphone is replaced; press Talk (or wait for the end) to get it back. These calls cannot be recorded or " +
-                "answered automatically, and the app must be switched on."
+                "microphone is replaced; press Talk (or wait for the end) to get it back. These calls cannot be recorded. " +
+                "Answering uses the call notification's Answer button (and the accessibility fallback if the phone blocks it), " +
+                "so Notification access is required; the Fix button in Answering helpers sets up the phone for it."
         )
     }
 }

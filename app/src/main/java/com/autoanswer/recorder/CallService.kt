@@ -44,8 +44,8 @@ class CallService : Service() {
 
     companion object {
         private const val CHANNEL = "autoanswer"
-        private const val CHANNEL_CTL = "callcontrols"
-        private const val CHANNEL_RING = "ringscreen"
+        private const val CHANNEL_CTL = "callcontrols2"
+        private const val CHANNEL_RING = "ringscreen2"
         private const val RING_ID = 3
         private const val NOTIF_ID = 1
         private const val CTL_ID = 2
@@ -101,6 +101,11 @@ class CallService : Service() {
     private var ringThread: Thread? = null
     @Volatile private var voipActive = false
     private var voipApp = ""
+    @Volatile private var voipAnsweredByUs = false
+    @Volatile private var voipPendingAnswer = false     // the app pressed Answer; the connected call should be handled as auto-answered
+    private var voipCaller = CallerInfo(null, null, false)
+    private var voipRule: Rule? = null
+    private var voipAnswerRunnable: Runnable? = null
     @Volatile private var ringPhase = false
     @Volatile private var ringStartMs = 0L
 
@@ -463,7 +468,7 @@ class CallService : Service() {
         ringThread?.interrupt()
         ringThread = Thread({
             try {
-                while (ringPhase && callActive) {
+                while (ringPhase && (callActive || voipActive)) {
                     val secs = (SystemClock.elapsedRealtime() - ringStartMs) / 1000
                     val timeUp = Prefs.ringMaxSeconds > 0 && secs >= Prefs.ringMaxSeconds
                     val repsDone = Prefs.ringMaxRepeats > 0 && engineState() == 2
@@ -556,7 +561,9 @@ class CallService : Service() {
                 runCatching { pfd?.close() }
             }
             val st = try { svc.playState() } catch (_: Throwable) { 0 }
-            if (st == -1 && Prefs.speakerFallback) {
+            if (st == -1 && voipActive) {
+                SessionLog.add("The auto-reply could not be injected into this $voipApp call")
+            } else if (st == -1 && Prefs.speakerFallback) {
                 SessionLog.add("Call-line injection is not available -> playing through the loudspeaker")
                 usedAcoustic = true
                 AcousticPlayer.start(this, g, delayMs.toLong(), Prefs.repeatCount, gapMs.toLong(), "Call")
@@ -658,6 +665,14 @@ class CallService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun hangUp() {
+        if (voipActive) {
+            val ok = VoipAnswerService.hangUpVoip()
+            SessionLog.add(
+                if (ok) "$voipApp call: hang-up sent"
+                else "Could not hang up the $voipApp call (no hang-up button found; the accessibility fallback is off)"
+            )
+            return
+        }
         if (lastState == TelephonyManager.CALL_STATE_IDLE) return
         var ok = false
         try { ok = telecom.endCall() } catch (t: Throwable) { SessionLog.add("endCall failed: ${t.message}") }
@@ -671,20 +686,27 @@ class CallService : Service() {
 
     // ------------------------------------------------------------ call controls (notification)
 
+    @Volatile private var ctlPopUntil = 0L
+    private var warnedNotifications = false
+
+    private fun controlsWanted() = callActive || voipActive
+
     private fun startControls() {
         if (ringPhase) return                         // the ring screen is showing: no second notification
         if (!(Prefs.callControls || answeredByUs || voipActive)) return
+        ctlPopUntil = SystemClock.elapsedRealtime() + 15000
         postControls(0)                    // the poll thread below fills in the real state a moment later
+        main.postDelayed({ runCatching { getSystemService(NotificationManager::class.java).cancel(CTL_ID) } }, 15000)
         ctlThread?.interrupt()
         ctlThread = Thread({
             try {
                 var last = ""
-                while (callActive || voipActive) {
+                while (controlsWanted()) {
                     val st = engineState()
                     val key = "$st|$lastGreetingLabel"
                     if (key != last) {
                         last = key
-                        main.post { if (callActive || voipActive) postControls(st) }
+                        main.post { if (controlsWanted()) postControls(st) }
                     }
                     Thread.sleep(800)
                 }
@@ -696,7 +718,10 @@ class CallService : Service() {
     private fun stopControls() {
         ctlThread?.interrupt()
         ctlThread = null
-        runCatching { getSystemService(NotificationManager::class.java).cancel(CTL_ID) }
+        val nm = getSystemService(NotificationManager::class.java)
+        runCatching { nm.cancel(CTL_ID) }
+        // the always-visible service notification goes back to its normal text
+        runCatching { nm.notify(NOTIF_ID, buildNotification()) }
     }
 
     private fun actionIntent(code: Int, action: String): PendingIntent =
@@ -705,8 +730,9 @@ class CallService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-    private fun postControls(state: Int) {
+    private fun controlsBuilder(channel: String, state: Int): NotificationCompat.Builder {
         val title = when {
+            voipActive && voipAnsweredByUs -> "$voipApp call answered by the app"
             voipActive -> "$voipApp call"
             answeredByUs -> "Call answered by the app"
             callIncoming -> "Incoming call in progress"
@@ -727,14 +753,14 @@ class CallService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
         val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        val n = NotificationCompat.Builder(this, CHANNEL_CTL)
+        return NotificationCompat.Builder(this, channel)
             .setSmallIcon(R.drawable.ic_stat)
             .setContentTitle(title)
             .setContentText(text)
             .setContentIntent(open)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setSilent(true)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .addAction(0, playLabel, actionIntent(11, ACTION_PLAY_PAUSE))
             .addAction(
@@ -743,8 +769,30 @@ class CallService : Service() {
                 actionIntent(if (voipActive) 14 else 12, if (voipActive) ACTION_TALK else ACTION_RESTART)
             )
             .addAction(0, "Other greeting", pick)
-            .build()
-        runCatching { getSystemService(NotificationManager::class.java).notify(CTL_ID, n) }
+    }
+
+    /**
+     * The controls live in TWO notifications: a copy inside the foreground-service notification (it can never be hidden or
+     * swiped away, so it is always there) and, for the first seconds of the call, a high-importance copy that pops up.
+     */
+    private fun postControls(state: Int) {
+        val nm = getSystemService(NotificationManager::class.java)
+        if (!nm.areNotificationsEnabled() && !warnedNotifications) {
+            warnedNotifications = true
+            SessionLog.add("Notifications are switched off for this app: call controls and the ring screen cannot be shown. Allow them in the phone's app settings.")
+        }
+        try {
+            nm.notify(NOTIF_ID, controlsBuilder(CHANNEL, state).setPriority(NotificationCompat.PRIORITY_LOW).build())
+        } catch (t: Throwable) {
+            SessionLog.add("Could not update the service notification: ${t.message}")
+        }
+        if (SystemClock.elapsedRealtime() < ctlPopUntil) {
+            try {
+                nm.notify(CTL_ID, controlsBuilder(CHANNEL_CTL, state).setPriority(NotificationCompat.PRIORITY_HIGH).build())
+            } catch (t: Throwable) {
+                SessionLog.add("Could not show the call-controls notification: ${t.message}")
+            }
+        }
     }
 
     private fun ctlPlayPause() {
@@ -768,13 +816,116 @@ class CallService : Service() {
             runCatching { svc?.stopGreeting() }
             runCatching { svc?.releaseToOwner() }
             SessionLog.add("Greeting stopped: your microphone is back in the call")
-            main.post { if (callActive || voipActive) postControls(0) }
+            main.post { if (controlsWanted()) postControls(0) }
         }
     }
 
     /**
+     * A WhatsApp / Telegram call is RINGING (reported by the notification listener, main thread). Same decision as for a
+     * normal call: rules, schedules, who to answer, reject / leave ringing / manual.
+     */
+    fun onVoipIncoming(app: String, key: String, candidates: List<String>, answer: PendingIntent, decline: PendingIntent?) {
+        if (!Prefs.voipInject || !Prefs.voipAnswer) return
+        if (callActive || voipActive) return
+        worker.execute {
+            val c = Callers.resolveVoip(this, candidates)
+            val rule = Rules.matching(c)
+            val (act, why) = decide(c, rule)
+            SessionLog.add(
+                "$app caller: ${c.describe()}" + (rule?.let { " | rule \"${it.name}\"" } ?: "") + " -> ${act.label} ($why)"
+            )
+            main.post { applyVoipAction(app, key, c, rule, act, answer, decline) }
+        }
+    }
+
+    private fun applyVoipAction(app: String, key: String, c: CallerInfo, rule: Rule?, act: Act, answer: PendingIntent, decline: PendingIntent?) {
+        if (!VoipAnswerService.isRinging(key)) return           // the caller already gave up
+        when (act) {
+            Act.ANSWER -> {
+                voipCaller = c
+                voipRule = rule
+                voipPendingAnswer = true
+                val wait = if (Prefs.delayedMode) Prefs.delaySeconds * 1000L else 400L
+                if (Prefs.delayedMode) SessionLog.add("Will answer the $app call in ${Prefs.delaySeconds}s if it is still ringing")
+                val r = Runnable {
+                    voipAnswerRunnable = null
+                    answerVoip(app, key, answer)
+                }
+                voipAnswerRunnable = r
+                main.postDelayed(r, wait)
+            }
+            Act.REJECT -> rejectVoip(app, decline)
+            Act.RING, Act.MANUAL -> { /* nothing automatic */ }
+        }
+    }
+
+    /** Sends the Answer button of the notification (with background-start permission), then escalates if it keeps ringing. */
+    private fun answerVoip(app: String, key: String, pi: PendingIntent) {
+        val ok = sendPending(pi)
+        SessionLog.add(if (ok) "$app: Answer action sent" else "$app: Answer action failed")
+        main.postDelayed({ voipPendingAnswer = false }, 40000)       // never leave a stale "auto-answered" mark behind
+        main.postDelayed({ verifyVoipAnswer(app, key, 1) }, 2500)
+    }
+
+    private fun verifyVoipAnswer(app: String, key: String, step: Int) {
+        if (voipActive) return                                      // connected: nothing to check
+        if (!VoipAnswerService.isRinging(key)) return               // not ringing any more (answered a moment ago, or cancelled)
+        if (step == 1) {
+            if (AnswerAccessibilityService.isRunning) {
+                SessionLog.add("$app: still ringing, trying the accessibility fallback")
+                AnswerAccessibilityService.request(8000, AnswerAccessibilityService.Mode.ANSWER)
+                main.postDelayed({ verifyVoipAnswer(app, key, 2) }, 9000)
+            } else {
+                SessionLog.add(
+                    "$app: still ringing. Use 'Fix Poco/Xiaomi/Samsung restrictions' in Settings > Answering helpers " +
+                        "and enable the accessibility fallback"
+                )
+            }
+        } else {
+            SessionLog.add("$app: still ringing after the accessibility fallback (no tappable Answer button found)")
+            voipPendingAnswer = false
+        }
+    }
+
+    private fun rejectVoip(app: String, decline: PendingIntent?) {
+        val ok = decline != null && sendPending(decline)
+        if (ok) {
+            SessionLog.add("$app: Decline action sent")
+        } else if (AnswerAccessibilityService.isRunning) {
+            SessionLog.add("$app: no Decline action in the notification -> tapping Decline through accessibility")
+            AnswerAccessibilityService.request(6000, AnswerAccessibilityService.Mode.DECLINE)
+        } else {
+            SessionLog.add("$app: cannot reject (no Decline action; the accessibility fallback is off)")
+        }
+    }
+
+    private fun sendPending(pi: PendingIntent): Boolean = try {
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            val opts = android.app.ActivityOptions.makeBasic()
+            opts.setPendingIntentBackgroundActivityStartMode(android.app.ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED)
+            pi.send(this, 0, null, null, null, null, opts.toBundle())
+        } else {
+            pi.send()
+        }
+        true
+    } catch (t: Throwable) {
+        SessionLog.add("PendingIntent.send failed: ${t.javaClass.simpleName}: ${t.message}")
+        false
+    }
+
+    /** The ringing notification vanished before the app answered (the caller hung up): forget the planned answer. */
+    fun onVoipRingEnded(key: String) {
+        val r = voipAnswerRunnable ?: return
+        main.removeCallbacks(r)
+        voipAnswerRunnable = null
+        voipPendingAnswer = false
+        SessionLog.add("The call was cancelled before the app answered")
+    }
+
+    /**
      * A WhatsApp / Telegram call connected or ended (reported by the notification listener, on the main thread).
-     * Offers the greeting controls for it; the greeting goes in through the virtual microphone.
+     * A call the app answered gets the same treatment as a normal auto-answered call (ring screen or greeting, quiet caller,
+     * optional hang-up); a call you answered yourself gets the greeting controls.
      */
     fun onVoipCall(active: Boolean, app: String) {
         if (!Prefs.voipInject) return
@@ -784,18 +935,85 @@ class CallService : Service() {
             voipApp = app
             lastGreetingFile = null
             lastGreetingLabel = ""
-            SessionLog.add("$app call connected: greeting controls are on")
-            startControls()
-            if (Prefs.voipAuto) {
-                worker.execute { startManualPlayback(null, Prefs.greetingDelaySec * 1000) }
+            val auto = voipPendingAnswer
+            voipPendingAnswer = false
+            voipAnsweredByUs = auto
+            if (auto) {
+                caller = voipCaller
+                currentRule = voipRule
+                SessionLog.add("$app call answered by the app")
+                val ring = shouldRing(currentRule)
+                if (ring) beginRing()
+                beginVoipAuto(ring)
+                if (!ring) startControls()
+            } else {
+                SessionLog.add("$app call connected: greeting controls are on")
+                startControls()
+                if (Prefs.voipAuto) {
+                    worker.execute { startManualPlayback(null, Prefs.greetingDelaySec * 1000) }
+                }
             }
         } else if (voipActive) {
             voipActive = false
+            voipAnsweredByUs = false
             stopControls()
+            endRingPhase()
             if (sessionActive) endSession()
+            CallVolume.restore(this)
+            caller = CallerInfo(null, null, false)
+            currentRule = null
             lastGreetingFile = null
             lastGreetingLabel = ""
             SessionLog.add("$app call ended")
+        }
+    }
+
+    /** Auto-answered VoIP call: ring tone (ring screen) or the greeting, into the call through the virtual microphone. */
+    private fun beginVoipAuto(ring: Boolean) {
+        sessionActive = true
+        if (Prefs.silenceCaller) CallVolume.duck(this)
+        val c = caller
+        val rule = currentRule
+        worker.execute {
+            val svc = ShizukuHelper.awaitService(3000)
+            if (svc == null) {
+                SessionLog.add("Shizuku service unavailable: nothing can be played into this call")
+                return@execute
+            }
+            try {
+                SessionLog.add(svc.startVoipSession(Prefs.muteMic))
+            } catch (t: Throwable) {
+                SessionLog.add("startVoipSession error: ${t.message}")
+                return@execute
+            }
+            val tone = if (ring && ringPhase) toneFile(Prefs.callerToneId) else null
+            val (g, why) = if (ring) {
+                Pair<File?, String>(tone, if (tone != null) "ring tone" else "no ring tone (silent ringing)")
+            } else {
+                GreetingResolver.resolve(this, c, rule)
+            }
+            SessionLog.add(if (ring) "Ring: $why" else "Greeting: $why")
+            lastGreetingFile = if (ring) null else g
+            lastGreetingLabel = if (ring) "" else why
+            if (g == null) {
+                if (!ring) startHangUpWatcher(false)
+                return@execute
+            }
+            val delayMs = if (ring) 0 else (rule?.delaySec ?: Prefs.greetingDelaySec) * 1000
+            val gapMs = (if (ring) Prefs.ringGapSec else Prefs.repeatGapSec) * 1000
+            val repeats = if (ring) (if (Prefs.ringMaxRepeats > 0) Prefs.ringMaxRepeats else 100000) else Prefs.repeatCount
+            var pfd: ParcelFileDescriptor? = null
+            try {
+                pfd = ParcelFileDescriptor.open(g, ParcelFileDescriptor.MODE_READ_ONLY)
+                SessionLog.add(svc.playGreeting(pfd, delayMs, repeats, gapMs))
+            } catch (t: Throwable) {
+                SessionLog.add("playGreeting error: ${t.message}")
+            } finally {
+                runCatching { pfd?.close() }
+            }
+            val st = try { svc.playState() } catch (_: Throwable) { 0 }
+            if (st == -1) SessionLog.add("The sound could not be injected into this $voipApp call (needs Android 13+, Shizuku and audio-routing permission)")
+            if (!ring) startHangUpWatcher(true)
         }
     }
 
@@ -847,7 +1065,7 @@ class CallService : Service() {
             AcousticPlayer.start(this, file, 0L, Prefs.repeatCount, gapMs.toLong(), "Call")
         }
         val now = engineState()
-        main.post { if (callActive || voipActive) postControls(now) }
+        main.post { if (controlsWanted()) postControls(now) }
     }
 
     /** Controls-only calls have no Shizuku session yet: start one (no recording, microphone untouched). */
@@ -856,7 +1074,7 @@ class CallService : Service() {
         sessionActive = true
         try {
             SessionLog.add(
-                if (voipActive) svc.startVoipSession()
+                if (voipActive) svc.startVoipSession(muteMic)
                 else svc.startSession(null, null, muteMic, false, Prefs.audioMode, Prefs.outputType, 0, 1, 0, false)
             )
         } catch (t: Throwable) {
@@ -868,8 +1086,17 @@ class CallService : Service() {
 
     private fun createChannels() {
         val nm = getSystemService(NotificationManager::class.java)
+        // Older versions used LOW-importance channels: they never pop up and phones tuck them away. New ids replace them.
+        runCatching { nm.deleteNotificationChannel("callcontrols") }
+        runCatching { nm.deleteNotificationChannel("ringscreen") }
         nm.createNotificationChannel(NotificationChannel(CHANNEL, "Auto-answer", NotificationManager.IMPORTANCE_LOW))
-        nm.createNotificationChannel(NotificationChannel(CHANNEL_CTL, "Call controls", NotificationManager.IMPORTANCE_LOW))
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL_CTL, "Call controls", NotificationManager.IMPORTANCE_HIGH).apply {
+                setSound(null, null)               // silent, but allowed to pop up at the start of a call
+                enableVibration(false)
+                lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+            }
+        )
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL_RING, "Incoming call screen", NotificationManager.IMPORTANCE_HIGH).apply {
                 setSound(null, null)               // the app plays its own tone

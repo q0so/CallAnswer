@@ -254,6 +254,16 @@ class MainActivity : ComponentActivity() {
                     getSystemService(android.app.NotificationManager::class.java).canUseFullScreenIntent()
                 } else true
             },
+            notificationsOk = { NotificationManagerCompat.from(this).areNotificationsEnabled() },
+            openNotificationSettings = {
+                try {
+                    startActivity(
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                    )
+                } catch (_: Throwable) {
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                }
+            },
             openFullScreenSettings = {
                 try {
                     if (android.os.Build.VERSION.SDK_INT >= 34) {

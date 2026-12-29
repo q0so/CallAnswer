@@ -40,7 +40,8 @@ interface ICallAudioService {
 
     // Starts a session for a WhatsApp / Telegram (VoIP) call: the greeting is then injected into the microphone input of the
     // apps through a system audio policy (the "virtual microphone" technique of the VirtuMic project). Android 13+ and shell privileges.
-    String startVoipSession() = 15;
+    // keepMuted: after the greeting the apps keep reading silence (auto-answered call) instead of getting the microphone back.
+    String startVoipSession(boolean keepMuted) = 15;
 
     // Greeting state: 0 = no greeting / idle, 1 = waiting or playing, 2 = finished, 3 = paused, -1 = could not be played (injection unsupported or blocked).
     int playState() = 7;

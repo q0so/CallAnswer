@@ -85,10 +85,10 @@ object ShizukuHelper {
         try { if (Shizuku.pingBinder()) Shizuku.requestPermission(REQ) } catch (_: Throwable) {}
     }
 
-    // version(5): the AIDL interface changed, so Shizuku must start a fresh user-service process.
+    // version(6): the AIDL interface changed, so Shizuku must start a fresh user-service process.
     private fun args() = Shizuku.UserServiceArgs(
         ComponentName(appCtx.packageName, CallAudioService::class.java.name)
-    ).daemon(false).processNameSuffix("callaudio").debuggable(BuildConfig.DEBUG).version(5)
+    ).daemon(false).processNameSuffix("callaudio").debuggable(BuildConfig.DEBUG).version(6)
 
     fun bind() {
         refresh()

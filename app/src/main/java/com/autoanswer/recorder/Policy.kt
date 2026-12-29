@@ -79,6 +79,34 @@ object Callers {
         return CallerInfo(number, name, contact)
     }
 
+    private fun isSavedName(ctx: Context, name: String): Boolean = try {
+        ctx.contentResolver.query(
+            ContactsContract.Contacts.CONTENT_URI,
+            arrayOf(ContactsContract.Contacts._ID),
+            "${ContactsContract.Contacts.DISPLAY_NAME} = ? COLLATE NOCASE",
+            arrayOf(name), null
+        )?.use { it.moveToFirst() } ?: false
+    } catch (_: Throwable) { false }
+
+    /** WhatsApp / Telegram calls: only notification texts are available, either a saved name or a phone number. */
+    fun resolveVoip(ctx: Context, candidates: List<String>): CallerInfo {
+        var number: String? = null
+        var name: String? = null
+        var contact = false
+        for (c in candidates) {
+            if (isNumberLike(c)) {
+                val n = normalize(c)
+                if (number == null) number = n
+                val info = resolveNumber(ctx, n)
+                if (info.isContact) { contact = true; name = info.name ?: name; break }
+            } else if (hasContacts(ctx) && c.length <= 60 && isSavedName(ctx, c)) {
+                contact = true; name = c; break
+            }
+        }
+        if (name == null) name = candidates.firstOrNull { !isNumberLike(it) }
+        return CallerInfo(number, name, contact, candidates)
+    }
+
     fun matches(e: NumEntry, c: CallerInfo): Boolean {
         val en = e.number
         if (en.isNotBlank()) {

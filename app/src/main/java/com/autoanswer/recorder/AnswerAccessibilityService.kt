@@ -15,7 +15,7 @@ import android.view.accessibility.AccessibilityNodeInfo
  */
 class AnswerAccessibilityService : AccessibilityService() {
 
-    enum class Mode { ANSWER, HANGUP }
+    enum class Mode { ANSWER, HANGUP, DECLINE }
 
     companion object {
         @Volatile var instance: AnswerAccessibilityService? = null
@@ -30,7 +30,7 @@ class AnswerAccessibilityService : AccessibilityService() {
             instance?.kick()
         }
 
-        private val ALLOWED = CallWords.dialerPackages +
+        private val ALLOWED = CallWords.dialerPackages + CallWords.voipPackages.keys +
             setOf("com.android.systemui", "com.miui.systemui", "com.miui.notification")
     }
 
@@ -87,7 +87,7 @@ class AnswerAccessibilityService : AccessibilityService() {
             if (click(node)) {
                 lastClick = SystemClock.uptimeMillis()
                 wantUntil = 0
-                SessionLog.add("Accessibility: tapped ${if (mode == Mode.ANSWER) "Answer" else "Hang up"} in $pkg")
+                SessionLog.add("Accessibility: tapped ${when (mode) { Mode.ANSWER -> "Answer"; Mode.HANGUP -> "Hang up"; Mode.DECLINE -> "Decline" }} in $pkg")
                 return true
             }
         }
@@ -98,17 +98,16 @@ class AnswerAccessibilityService : AccessibilityService() {
         if (n == null || depth > 25) return null
         val text = (n.text?.toString().orEmpty() + " " + n.contentDescription?.toString().orEmpty()).trim()
         val id = n.viewIdResourceName.orEmpty()
-        val answering = mode == Mode.ANSWER
-        val byText = text.isNotEmpty() && text.length <= 40 && if (answering) {
-            CallWords.answerRx.containsMatchIn(text) && !CallWords.declineRx.containsMatchIn(text)
-        } else {
-            hangupRx.containsMatchIn(text)
+        val byText = text.isNotEmpty() && text.length <= 40 && when (mode) {
+            Mode.ANSWER -> CallWords.answerRx.containsMatchIn(text) && !CallWords.declineRx.containsMatchIn(text)
+            Mode.HANGUP -> hangupRx.containsMatchIn(text)
+            Mode.DECLINE -> CallWords.declineRx.containsMatchIn(text)
         }
-        val byId = if (answering) {
-            id.contains("accept", ignoreCase = true) || id.contains("answer", ignoreCase = true)
-        } else {
-            id.contains("end_call", ignoreCase = true) || id.contains("hangup", ignoreCase = true) ||
+        val byId = when (mode) {
+            Mode.ANSWER -> id.contains("accept", ignoreCase = true) || id.contains("answer", ignoreCase = true)
+            Mode.HANGUP -> id.contains("end_call", ignoreCase = true) || id.contains("hangup", ignoreCase = true) ||
                 id.contains("hang_up", ignoreCase = true) || id.contains("endcall", ignoreCase = true)
+            Mode.DECLINE -> id.contains("decline", ignoreCase = true) || id.contains("reject", ignoreCase = true)
         }
         if (n.isVisibleToUser && (byText || byId)) return n
         for (i in 0 until n.childCount) {

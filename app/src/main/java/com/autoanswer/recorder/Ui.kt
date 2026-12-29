@@ -85,6 +85,8 @@ class Actions(
     val pickFont: () -> Unit,
     val fullScreenOk: () -> Boolean,
     val openFullScreenSettings: () -> Unit,
+    val notificationsOk: () -> Boolean,
+    val openNotificationSettings: () -> Unit,
 )
 
 enum class Dest(val title: String) {

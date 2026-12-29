@@ -107,6 +107,7 @@ object Prefs {
     // ---- WhatsApp / Telegram calls: greeting injected into the call through the virtual microphone
     var voipInject by mutableStateOf(false)
     var voipAuto by mutableStateOf(false)
+    var voipAnswer by mutableStateOf(false)           // answer these calls automatically (same rules as normal calls)
 
     // ---- per-number rules
     var rulesEnabled by mutableStateOf(true)
@@ -182,6 +183,7 @@ object Prefs {
         ringUi = ringUiFromJson(sp.getString("ringUi", null))
         voipInject = sp.getBoolean("voipInject", false)
         voipAuto = sp.getBoolean("voipAuto", false)
+        voipAnswer = sp.getBoolean("voipAnswer", false)
         rulesEnabled = sp.getBoolean("rulesOn", true)
         rules = rulesFromJson(sp.getString("rules", null))
         scheduleGate = sp.getBoolean("schedOn", false)
@@ -241,6 +243,7 @@ object Prefs {
             .putString("ringUi", ringUiToJson(ringUi))
             .putBoolean("voipInject", voipInject)
             .putBoolean("voipAuto", voipAuto)
+            .putBoolean("voipAnswer", voipAnswer)
             .putBoolean("rulesOn", rulesEnabled)
             .putString("rules", rulesToJson(rules))
             .remove("wa").remove("tg").remove("voipGreeting")

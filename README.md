@@ -44,8 +44,20 @@ Settings > WhatsApp & Telegram calls. When one of these calls connects (the app 
 is needed) a notification offers **Play / Pause**, **Talk** and **Other greeting**. The greeting is injected into the call itself with the
 "virtual microphone" technique of the VirtuMic project: through Shizuku the app registers a system audio policy that replaces the microphone
 input of recording apps with the greeting, and removes it again when the greeting ends or when you press **Talk**. Needs Android 13+.
-While the greeting plays your own microphone is replaced. These calls cannot be recorded or auto-answered. "Play automatically" starts the
-greeting as soon as the call connects. The Log tab reports each step (policy registered, track created, errors).
+While the greeting plays your own microphone is replaced. These calls cannot be recorded. "Play automatically" starts the
+greeting as soon as a call you answered connects. The Log tab reports each step (policy registered, track created, errors).
+
+**Answer these calls automatically** gives WhatsApp / Telegram calls the same treatment as normal calls: rules per number (answer / reject / leave
+ringing / manual, greeting, delay, ring screen), schedules, who to answer, reject unanswered, answer delay, ring screen, greeting delay / repeats,
+hang-up after the greeting, quiet caller and the controls notification. The app presses the **Answer** button of the call notification (sent with
+background-start permission); if the phone still lets it ring it taps the on-screen Answer through the accessibility fallback. Reject presses
+Decline the same way. On Poco / Xiaomi / Samsung run **Fix restrictions** once. The Log tab shows what each call notification contained and
+which step answered.
+
+## Notifications
+Call controls and the ring screen are notifications. During a call the controls are also shown inside the always-visible service notification,
+and pop up as a heads-up notification for the first seconds. If nothing appears: Home > Setup shows whether notifications are allowed; on Xiaomi / Poco
+also allow "Floating notifications" and "Lock screen" in the app's notification settings. The Log tab says when the phone blocks them.
 
 ## Deciding what happens to an incoming call
 1. **Rules per number** (first enabled match wins): applies to specific numbers / saved contacts / unknown numbers / everyone;

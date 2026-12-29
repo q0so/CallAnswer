@@ -116,8 +116,14 @@ private fun SetupCard(a: Actions, tick: Int) {
     val phoneOk = remember(tick) { a.hasPhonePerms() }
     val contactsOk = remember(tick) { a.hasContactPerms() }
     val batteryOk = remember(tick) { a.batteryOk() }
+    val notifOk = remember(tick, ShizukuHelper.prepareVersion) { a.notificationsOk() }
     SectionCard("Setup", Icons.Rounded.Security) {
         CheckRow(phoneOk, "Phone & notification permissions", "Grant") { a.requestPerms() }
+        CheckRow(
+            notifOk,
+            "Notifications allowed (call controls and the ring screen are notifications)",
+            "Allow"
+        ) { a.openNotificationSettings() }
         CheckRow(contactsOk, "Contacts & call log (for who-to-answer rules)", "Grant") { a.requestContactPerms() }
         CheckRow(
             ShizukuHelper.running,
