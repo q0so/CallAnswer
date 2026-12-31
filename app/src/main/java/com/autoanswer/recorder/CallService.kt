@@ -844,7 +844,6 @@ class CallService : Service() {
             Act.ANSWER -> {
                 voipCaller = c
                 voipRule = rule
-                voipPendingAnswer = true
                 val wait = if (Prefs.delayedMode) Prefs.delaySeconds * 1000L else 400L
                 if (Prefs.delayedMode) SessionLog.add("Will answer the $app call in ${Prefs.delaySeconds}s if it is still ringing")
                 val r = Runnable {
@@ -861,6 +860,7 @@ class CallService : Service() {
 
     /** Sends the Answer button of the notification (with background-start permission), then escalates if it keeps ringing. */
     private fun answerVoip(app: String, key: String, pi: PendingIntent) {
+        voipPendingAnswer = true                       // from now on a connected call counts as answered by the app
         val ok = sendPending(pi)
         SessionLog.add(if (ok) "$app: Answer action sent" else "$app: Answer action failed")
         main.postDelayed({ voipPendingAnswer = false }, 40000)       // never leave a stale "auto-answered" mark behind
@@ -931,6 +931,9 @@ class CallService : Service() {
         if (!Prefs.voipInject) return
         if (active) {
             if (voipActive || callActive) return
+            // You answered first: the planned automatic answer is cancelled (it would press a stale button).
+            voipAnswerRunnable?.let { main.removeCallbacks(it) }
+            voipAnswerRunnable = null
             voipActive = true
             voipApp = app
             lastGreetingFile = null

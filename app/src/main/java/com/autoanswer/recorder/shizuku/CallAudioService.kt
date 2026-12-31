@@ -7,6 +7,7 @@ import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
+import android.os.Binder
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
@@ -289,7 +290,7 @@ class CallAudioService : ICallAudioService.Stub() {
         if (track == null) {
             track = openVoipTrack(note)
             if (track == null) {
-                injectStatus = "BLOCKED: the audio policy could not be registered"
+                injectStatus = "BLOCKED: the virtual microphone could not be created (see the log lines above)"
                 playStateValue = -1
                 return
             }
@@ -329,6 +330,17 @@ class CallAudioService : ICallAudioService.Stub() {
      * Everything goes through reflection: these are system APIs. Needs MODIFY_AUDIO_ROUTING (the shell has it), Android 13+.
      */
     private fun openVoipTrack(note: (String) -> Unit): AudioTrack? {
+        // AudioPolicy.createAudioTrackSource() checks MODIFY_AUDIO_ROUTING with checkCallingOrSelfPermission. While a call from the
+        // app is being handled, "the caller" is the app (which has no such permission) -> null. Act as this process (shell) instead.
+        val token = Binder.clearCallingIdentity()
+        try {
+            return openVoipTrackInner(note)
+        } finally {
+            Binder.restoreCallingIdentity(token)
+        }
+    }
+
+    private fun openVoipTrackInner(note: (String) -> Unit): AudioTrack? {
         closeVoip()
         try {
             val am = audioManager()
@@ -376,7 +388,14 @@ class CallAudioService : ICallAudioService.Stub() {
                 return null
             }
             vPolicy = policy
-            val t = policy.javaClass.getDeclaredMethod("createAudioTrackSource", mix.javaClass).invoke(policy, mix) as AudioTrack
+            val status = runCatching { policy.javaClass.getDeclaredMethod("getStatus").invoke(policy) }.getOrNull()
+            note("audio policy status=$status (2 = registered)")
+            val t = policy.javaClass.getDeclaredMethod("createAudioTrackSource", mix.javaClass).invoke(policy, mix) as? AudioTrack
+            if (t == null) {
+                note("createAudioTrackSource returned nothing: the policy is not ready or MODIFY_AUDIO_ROUTING is not granted to the shell on this phone")
+                closeVoip()
+                return null
+            }
             if (t.state != AudioTrack.STATE_INITIALIZED) {
                 note("the injection track did not initialise (state ${t.state})")
                 runCatching { t.release() }
