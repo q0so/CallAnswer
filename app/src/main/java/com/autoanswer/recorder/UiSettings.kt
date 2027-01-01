@@ -408,13 +408,20 @@ private fun VoipCard(a: Actions, tick: Int) {
                     "For calls you answer yourself: it starts as soon as the call connects (after the greeting start delay).",
                     Prefs.voipAuto
                 ) { Prefs.voipAuto = it; Prefs.save() }
+                SwitchRow(
+                    "Keep my microphone muted after the greeting",
+                    "Like a normal auto-answered call: once the greeting or ring tone is over the other person keeps hearing " +
+                        "silence (not your room) until you press Talk in the notification or answer on the ring screen.",
+                    Prefs.voipKeepMuted
+                ) { Prefs.voipKeepMuted = it; Prefs.save() }
                 CheckRow(listenerOk, "Notification access (detects the connected call)", "Grant") { a.openListenerSettings() }
                 CheckRow(ShizukuHelper.bound, "Shizuku connected (needed for the audio routing)", "Open Shizuku") { a.openShizuku() }
             }
         }
         InfoText(
             "Works like the VirtuMic virtual microphone: Android 13 or newer, Shizuku running. While the greeting plays, your own " +
-                "microphone is replaced; press Talk (or wait for the end) to get it back. These calls cannot be recorded. " +
+                "microphone is replaced; press Talk to get it back. Recording follows Calls & controls > Recording (the other person " +
+                "and the greeting are recorded, not your own voice). " +
                 "Answering uses the call notification's Answer button (and the accessibility fallback if the phone blocks it), " +
                 "so Notification access is required; the Fix button in Answering helpers sets up the phone for it."
         )

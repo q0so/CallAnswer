@@ -102,7 +102,9 @@ class CallService : Service() {
     @Volatile private var voipActive = false
     private var voipApp = ""
     @Volatile private var voipAnsweredByUs = false
+    @Volatile private var voipSawRinging = false         // the call rang first (incoming) instead of being started by you
     @Volatile private var voipPendingAnswer = false     // the app pressed Answer; the connected call should be handled as auto-answered
+    @Volatile private var voipIncoming = false
     private var voipCaller = CallerInfo(null, null, false)
     private var voipRule: Rule? = null
     private var voipAnswerRunnable: Runnable? = null
@@ -546,7 +548,7 @@ class CallService : Service() {
                 main.post { startControls() }
                 return@execute
             }
-            ensureSession(svc, Prefs.muteMic)
+            ensureSession(svc, if (voipActive) Prefs.voipKeepMuted else Prefs.muteMic)
             AcousticPlayer.stop()
             usedAcoustic = false
             val delayMs = (rule?.delaySec ?: Prefs.greetingDelaySec) * 1000
@@ -825,6 +827,7 @@ class CallService : Service() {
      * normal call: rules, schedules, who to answer, reject / leave ringing / manual.
      */
     fun onVoipIncoming(app: String, key: String, candidates: List<String>, answer: PendingIntent, decline: PendingIntent?) {
+        voipSawRinging = true
         if (!Prefs.voipInject || !Prefs.voipAnswer) return
         if (callActive || voipActive) return
         worker.execute {
@@ -941,6 +944,8 @@ class CallService : Service() {
             val auto = voipPendingAnswer
             voipPendingAnswer = false
             voipAnsweredByUs = auto
+            voipIncoming = auto || voipSawRinging
+            voipSawRinging = false
             if (auto) {
                 caller = voipCaller
                 currentRule = voipRule
@@ -952,6 +957,17 @@ class CallService : Service() {
             } else {
                 SessionLog.add("$app call connected: greeting controls are on")
                 startControls()
+                if (shouldRecordVoip(false)) {
+                    worker.execute {
+                        val svc = ShizukuHelper.awaitService(3000)
+                        if (svc == null) {
+                            SessionLog.add("Shizuku service unavailable: this $app call is not recorded")
+                        } else {
+                            ensureSession(svc, Prefs.voipKeepMuted)
+                            startVoipRecordingNow(svc)
+                        }
+                    }
+                }
                 if (Prefs.voipAuto) {
                     worker.execute { startManualPlayback(null, Prefs.greetingDelaySec * 1000) }
                 }
@@ -959,6 +975,8 @@ class CallService : Service() {
         } else if (voipActive) {
             voipActive = false
             voipAnsweredByUs = false
+            voipIncoming = false
+            voipSawRinging = false
             stopControls()
             endRingPhase()
             if (sessionActive) endSession()
@@ -968,6 +986,31 @@ class CallService : Service() {
             lastGreetingFile = null
             lastGreetingLabel = ""
             SessionLog.add("$app call ended")
+        }
+    }
+
+    /** Recording of WhatsApp / Telegram calls follows the Recording setting of "Calls & controls". */
+    private fun shouldRecordVoip(auto: Boolean): Boolean =
+        if (auto) Prefs.recordMode != RecordMode.OFF else Prefs.recordMode == RecordMode.ALL
+
+    /** Starts the recording of the VoIP call that is running (the other person + what the app plays into it). */
+    private fun startVoipRecordingNow(svc: ICallAudioService) {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val dir = if (voipIncoming) "in" else "out"
+        val slug = voipApp.filter { it.isLetterOrDigit() }
+        val pcm = File(Recordings.dir(this), "call_${stamp}_${dir}_$slug${Callers.fileTag(caller)}.pcm")
+        sessionPcm = pcm
+        var rp: ParcelFileDescriptor? = null
+        try {
+            rp = ParcelFileDescriptor.open(
+                pcm,
+                ParcelFileDescriptor.MODE_CREATE or ParcelFileDescriptor.MODE_WRITE_ONLY or ParcelFileDescriptor.MODE_TRUNCATE
+            )
+            SessionLog.add(svc.startVoipRecording(rp))
+        } catch (t: Throwable) {
+            SessionLog.add("startVoipRecording error: ${t.message}")
+        } finally {
+            runCatching { rp?.close() }
         }
     }
 
@@ -984,11 +1027,12 @@ class CallService : Service() {
                 return@execute
             }
             try {
-                SessionLog.add(svc.startVoipSession(Prefs.muteMic))
+                SessionLog.add(svc.startVoipSession(Prefs.voipKeepMuted))
             } catch (t: Throwable) {
                 SessionLog.add("startVoipSession error: ${t.message}")
                 return@execute
             }
+            if (shouldRecordVoip(true)) startVoipRecordingNow(svc)
             val tone = if (ring && ringPhase) toneFile(Prefs.callerToneId) else null
             val (g, why) = if (ring) {
                 Pair<File?, String>(tone, if (tone != null) "ring tone" else "no ring tone (silent ringing)")
@@ -999,6 +1043,8 @@ class CallService : Service() {
             lastGreetingFile = if (ring) null else g
             lastGreetingLabel = if (ring) "" else why
             if (g == null) {
+                // nothing to play, but an auto-answered call must still not hear your room
+                if (Prefs.voipKeepMuted) runCatching { svc.muteNow() }
                 if (!ring) startHangUpWatcher(false)
                 return@execute
             }
@@ -1046,7 +1092,7 @@ class CallService : Service() {
         }
         lastGreetingFile = file
         lastGreetingLabel = label
-        ensureSession(svc)
+        ensureSession(svc, voipActive && Prefs.voipKeepMuted)
         AcousticPlayer.stop()
         usedAcoustic = false
         val gapMs = Prefs.repeatGapSec * 1000

@@ -43,8 +43,8 @@ Settings > Ring screen. When on, the app still answers the call, but to you it l
 Settings > WhatsApp & Telegram calls. When one of these calls connects (the app sees their ongoing-call notification, so **Notification access**
 is needed) a notification offers **Play / Pause**, **Talk** and **Other greeting**. The greeting is injected into the call itself with the
 "virtual microphone" technique of the VirtuMic project: through Shizuku the app registers a system audio policy that replaces the microphone
-input of recording apps with the greeting, and removes it again when the greeting ends or when you press **Talk**. Needs Android 13+.
-While the greeting plays your own microphone is replaced. These calls cannot be recorded. "Play automatically" starts the
+input of recording apps with the greeting, and removes it again when you press **Talk** or answer on the ring screen; with **Keep my microphone muted after the greeting** (on by default) the other person hears silence after the greeting, not your room. Needs Android 13+.
+While the greeting plays your own microphone is replaced. Recording: the other person's voice is captured through a loop-back audio policy (it keeps playing normally) and the greeting / ring tone the app sends is added; your own voice is not recorded. It follows Calls & controls > Recording ("Calls the app answers" = auto-answered ones, "All calls" = every WhatsApp / Telegram call). "Play automatically" starts the
 greeting as soon as a call you answered connects. The Log tab reports each step (policy registered, track created, errors).
 
 **Answer these calls automatically** gives WhatsApp / Telegram calls the same treatment as normal calls: rules per number (answer / reject / leave

@@ -43,6 +43,14 @@ interface ICallAudioService {
     // keepMuted: after the greeting the apps keep reading silence (auto-answered call) instead of getting the microphone back.
     String startVoipSession(boolean keepMuted) = 15;
 
+    // Records a WhatsApp / Telegram call (inside a session started with startVoipSession): the other person's voice is captured
+    // through a loop-back audio policy on the "voice communication" playback usage (it keeps playing normally), and the greeting /
+    // ring tone the app sends into the call is mixed in. The phone's own microphone is not recorded.
+    String startVoipRecording(in ParcelFileDescriptor recordingPcm) = 16;
+
+    // VoIP session: replace the microphone input of the apps by silence right away (the policy stays until releaseToOwner / stop).
+    void muteNow() = 17;
+
     // Greeting state: 0 = no greeting / idle, 1 = waiting or playing, 2 = finished, 3 = paused, -1 = could not be played (injection unsupported or blocked).
     int playState() = 7;
 

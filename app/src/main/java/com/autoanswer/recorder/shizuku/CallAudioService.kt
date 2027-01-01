@@ -66,6 +66,7 @@ class CallAudioService : ICallAudioService.Stub() {
     // WhatsApp / Telegram: the greeting goes into the apps' microphone input through an audio policy
     private var voipMode = false
     private var vPolicy: Any? = null
+    private var vRecPolicy: Any? = null         // loop-back policy that captures the other person's voice
     private val voipLock = Any()
     private var playData = ShortArray(0)       // what the play thread writes (converted to the track's format)
     private var playRate = RATE
@@ -413,6 +414,142 @@ class CallAudioService : ICallAudioService.Stub() {
         }
     }
 
+    // ---------------------------------------------------------------- recording a WhatsApp / Telegram call
+
+    @Synchronized
+    override fun startVoipRecording(recordingPcm: ParcelFileDescriptor?): String {
+        val r = StringBuilder()
+        fun note(s: String) { r.append(s).append('\n') }
+        if (!running || !voipMode) return "no VoIP session"
+        if (recordingPcm == null) return "no recording file"
+        try {
+            outPfd = recordingPcm
+            out = FileOutputStream(recordingPcm.fileDescriptor)
+            recordedSamples = 0
+            peak = 0
+            segs.clear()
+            val sink = openVoipSink { note(it) }
+            if (sink == null) {
+                note("WARNING: the other person's voice cannot be captured on this phone: this call is not recorded")
+                runCatching { out?.close() }
+                out = null
+                outPfd = null
+            } else {
+                rec = sink
+                rec2 = null
+                mixGreeting = true                 // the greeting / ring tone sent into the call is added to the recording
+                recThread = Thread({ voipRecordLoop(sink) }, "rec").also { it.start() }
+                note("recording the call: the other person + what the app plays into it (not your own voice)")
+            }
+        } catch (t: Throwable) {
+            note("startVoipRecording error: ${t.root()}")
+        }
+        return r.toString().trim()
+    }
+
+    private fun openVoipSink(note: (String) -> Unit): AudioRecord? {
+        val token = Binder.clearCallingIdentity()      // same reason as in openVoipTrack
+        try {
+            return openVoipSinkInner(note)
+        } finally {
+            Binder.restoreCallingIdentity(token)
+        }
+    }
+
+    private fun openVoipSinkInner(note: (String) -> Unit): AudioRecord? {
+        closeVoipRec()
+        try {
+            val am = audioManager()
+            val ctx = ShellEnv.context
+            val ruleBuilderCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
+            val rb = ruleBuilderCls.getDeclaredConstructor().newInstance()
+            val addRule = ruleBuilderCls.getDeclaredMethod("addMixRule", Int::class.javaPrimitiveType, Any::class.java)
+            // RULE_MATCH_ATTRIBUTE_USAGE = 1: everything played with the voice-communication usage (WhatsApp / Telegram call audio)
+            for (usage in intArrayOf(AudioAttributes.USAGE_VOICE_COMMUNICATION, AudioAttributes.USAGE_VOICE_COMMUNICATION_SIGNALLING)) {
+                addRule.invoke(rb, 1, AudioAttributes.Builder().setUsage(usage).build())
+            }
+            val rule = ruleBuilderCls.getDeclaredMethod("build").invoke(rb) ?: error("no mixing rule")
+
+            val fmt = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(VOIP_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build()
+            val mixBuilderCls = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
+            val mb = mixBuilderCls.getDeclaredConstructor(rule.javaClass).newInstance(rule)
+            mixBuilderCls.getDeclaredMethod("setFormat", AudioFormat::class.java).invoke(mb, fmt)
+            // ROUTE_FLAG_RENDER | ROUTE_FLAG_LOOP_BACK = 3: copy the audio into the capture AND let it play normally
+            mixBuilderCls.getDeclaredMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, 3)
+            val mix = mixBuilderCls.getDeclaredMethod("build").invoke(mb) ?: error("no audio mix")
+
+            val policyBuilderCls = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
+            val pb = policyBuilderCls.getDeclaredConstructor(Context::class.java).newInstance(ctx)
+            runCatching { policyBuilderCls.getDeclaredMethod("setLooper", Looper::class.java).invoke(pb, Looper.getMainLooper()) }
+            policyBuilderCls.getDeclaredMethod("addMix", mix.javaClass).invoke(pb, mix)
+            val policy = policyBuilderCls.getDeclaredMethod("build").invoke(pb) ?: error("no audio policy")
+
+            val code = AudioManager::class.java.getDeclaredMethod("registerAudioPolicy", policy.javaClass).invoke(am, policy) as Int
+            if (code != 0) {
+                note("recording policy: registerAudioPolicy failed (code $code)")
+                return null
+            }
+            vRecPolicy = policy
+            val sink = policy.javaClass.getDeclaredMethod("createAudioRecordSink", mix.javaClass).invoke(policy, mix) as? AudioRecord
+            if (sink == null) {
+                note("createAudioRecordSink returned nothing (this phone does not allow capturing call playback)")
+                closeVoipRec()
+                return null
+            }
+            sink.startRecording()
+            if (sink.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                note("the capture of the call audio did not start")
+                runCatching { sink.release() }
+                closeVoipRec()
+                return null
+            }
+            note("call-audio capture ready (loop-back on the voice-communication usage)")
+            return sink
+        } catch (t: Throwable) {
+            note("call-audio capture failed: ${t.root()}")
+            closeVoipRec()
+            return null
+        }
+    }
+
+    private fun unregisterPolicy(p: Any) {
+        val am = audioMgr
+        try {
+            AudioManager::class.java.getDeclaredMethod("unregisterAudioPolicyAsync", p.javaClass).invoke(am, p)
+        } catch (_: Throwable) {
+            runCatching { AudioManager::class.java.getDeclaredMethod("unregisterAudioPolicy", p.javaClass).invoke(am, p) }
+        }
+    }
+
+    private fun closeVoipRec() {
+        synchronized(voipLock) {
+            vRecPolicy?.let { unregisterPolicy(it) }
+            vRecPolicy = null
+        }
+    }
+
+    /** The captured call audio arrives at 48 kHz: average each group of three samples down to the 16 kHz of the recording. */
+    private fun voipRecordLoop(sink: AudioRecord) {
+        val raw = ShortArray(VOIP_RATE / 10)
+        val buf = ShortArray(RATE / 10)
+        val bytes = ByteArray(buf.size * 2)
+        while (running) {
+            val n = try { sink.read(raw, 0, raw.size) } catch (_: Throwable) { -1 }
+            if (n < 0) break
+            if (n < 3) continue
+            val m = n / 3
+            for (i in 0 until m) {
+                val sum = raw[3 * i] + raw[3 * i + 1] + raw[3 * i + 2]
+                buf[i] = (sum / 3).toShort()
+            }
+            if (!emit(buf, m, bytes)) break
+        }
+    }
+
     /** Gives the real microphone back to the apps. Safe to call at any time and from any thread. */
     private fun closeVoip() {
         synchronized(voipLock) {
@@ -422,16 +559,16 @@ class CallAudioService : ICallAudioService.Stub() {
                 runCatching { track?.release() }
                 track = null
             }
-            if (p != null) {
-                val am = audioMgr
-                try {
-                    AudioManager::class.java.getDeclaredMethod("unregisterAudioPolicyAsync", p.javaClass).invoke(am, p)
-                } catch (_: Throwable) {
-                    runCatching { AudioManager::class.java.getDeclaredMethod("unregisterAudioPolicy", p.javaClass).invoke(am, p) }
-                }
-            }
+            if (p != null) unregisterPolicy(p)
             vPolicy = null
         }
+    }
+
+    @Synchronized
+    override fun muteNow() {
+        if (!running || !voipMode || track != null) return
+        track = openVoipTrack { }
+        track?.setVolume(1f)
     }
 
     override fun pauseGreeting() {
@@ -747,28 +884,34 @@ class CallAudioService : ICallAudioService.Stub() {
                     buf[i] = max(-32768, min(32767, sum)).toShort()
                 }
             }
-            if (mixGreeting && segs.isNotEmpty()) {
-                for (sg in segs) {
-                    val base = recordedSamples - sg.startRec
-                    if (base >= sg.len || base + n <= 0) continue
-                    for (i in 0 until n) {
-                        val gi = base + i
-                        if (gi >= 0 && gi < sg.len) {
-                            val sum = buf[i] + sg.data[sg.off + gi.toInt()]
-                            buf[i] = max(-32768, min(32767, sum)).toShort()
-                        }
+            if (!emit(buf, n, bytes)) break
+        }
+    }
+
+    /** Adds the greeting segments (when the capture does not contain them), writes [n] samples to the file. */
+    private fun emit(buf: ShortArray, n: Int, bytes: ByteArray): Boolean {
+        if (mixGreeting && segs.isNotEmpty()) {
+            for (sg in segs) {
+                val base = recordedSamples - sg.startRec
+                if (base >= sg.len || base + n <= 0) continue
+                for (i in 0 until n) {
+                    val gi = base + i
+                    if (gi >= 0 && gi < sg.len) {
+                        val sum = buf[i] + sg.data[sg.off + gi.toInt()]
+                        buf[i] = max(-32768, min(32767, sum)).toShort()
                     }
                 }
             }
-            for (i in 0 until n) {
-                val v = buf[i].toInt()
-                bytes[2 * i] = (v and 0xFF).toByte()
-                bytes[2 * i + 1] = (v shr 8).toByte()
-                val a = abs(v); if (a > peak) peak = a
-            }
-            try { out?.write(bytes, 0, n * 2) } catch (_: Throwable) { break }
-            recordedSamples += n
         }
+        for (i in 0 until n) {
+            val v = buf[i].toInt()
+            bytes[2 * i] = (v and 0xFF).toByte()
+            bytes[2 * i + 1] = (v shr 8).toByte()
+            val a = abs(v); if (a > peak) peak = a
+        }
+        try { out?.write(bytes, 0, n * 2) } catch (_: Throwable) { return false }
+        recordedSamples += n
+        return true
     }
 
     private fun alive(g: Int) = running && g == playGen
@@ -793,6 +936,7 @@ class CallAudioService : ICallAudioService.Stub() {
      */
     private fun playLoop(t: AudioTrack, delayMs: Int, repeats: Int, gapMs: Int, g: Int) {
         val voip = voipMode
+        val src16 = greeting                                   // the original 16 kHz greeting (for the recording mix)
         val data = if (voip) playData else greeting
         val rate = if (voip) playRate else RATE
         val ch = if (voip) playChannels else 1
@@ -810,6 +954,7 @@ class CallAudioService : ICallAudioService.Stub() {
                     if (paused) { Thread.sleep(50); continue }
                     val len = min(chunk, data.size - off)
                     if (!voip) segs.add(Seg(recordedSamples, data, off, len))
+                    else if (out != null) segs.add(Seg(recordedSamples, src16, off / (3 * ch), len / (3 * ch)))
                     val w = t.write(data, off, len)
                     if (w < 0) break
                     off += w
@@ -845,6 +990,7 @@ class CallAudioService : ICallAudioService.Stub() {
         runCatching { rec?.release() }
         runCatching { rec2?.release() }
         rec2 = null
+        closeVoipRec()
         track = null; rec = null; recThread = null; playThread = null
         if (micChanged) {
             runCatching { audioMgr?.isMicrophoneMute = micWasMuted }
